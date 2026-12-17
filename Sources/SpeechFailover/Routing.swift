@@ -8,14 +8,17 @@ public protocol TranscriptionEngine: Sendable {
     func makeStream(locale: String) async throws -> any RecognitionStream
 }
 
-/// One recognition pass. The session calls `feed` and `finish` from one task at a time and never
-/// calls `feed` after `finish`. Calls must honour task cancellation: a call that ignores it cannot
-/// be timed out.
+/// One recognition pass. The session never has two calls in flight on a live stream and never
+/// calls `feed` after `finish`. A call that misses its deadline is cancelled and abandoned: it may
+/// keep running, `cancel()` may be called while that `feed` or `finish` is still in flight, and
+/// the engine may be asked for a new stream while the abandoned one is still stuck. Adapters must
+/// tolerate all three.
 public protocol RecognitionStream: Sendable {
     func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent]
     func finish() async throws -> [RecognitionEvent]
-    /// Called when the session abandons this stream (failover, timeout, `cancel()`), possibly
-    /// while a `feed` is still in flight. Release the model and other resources here. The session
+    /// Called when the session abandons this stream (failover, timeout, `cancel()`, or a stream
+    /// that finished starting after its deadline), possibly while a `feed` or `finish` is still
+    /// in flight. Release the model and other resources here. The session
     /// does not wait for it.
     func cancel() async
 }

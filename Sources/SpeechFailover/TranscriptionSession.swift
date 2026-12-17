@@ -4,12 +4,13 @@
 /// a call runs past its deadline, the session asks the router for the next engine, rewinds to the
 /// transcript watermark (minus a short pre-roll for acoustic context) and replays the buffered
 /// audio the failed engine never finalized. Words the new engine re-recognises behind the
-/// watermark are dropped by the ledger, so no audio is transcribed twice; audio that already left
+/// watermark are dropped by the ledger, so no audio is written into the transcript twice; audio that already left
 /// the buffer is declared lost rather than skipped. When `finish()` returns, every frame of
 /// accepted audio is settled, either by an engine's finalization promise or by a declared gap.
 ///
-/// Concurrency: engine calls are made by one task at a time (`drain`, or `finish` once the drain
-/// has stopped). Every stream gets an `epoch`; after each `await` on an engine call the session
+/// Concurrency: the session has at most one call in flight on its live stream (`drain`, or
+/// `finish` once the drain has stopped). A call that misses its deadline is abandoned and may
+/// still be running in the background while the replacement is called. Every stream gets an `epoch`; after each `await` on an engine call the session
 /// checks the epoch is unchanged before using the result, so a result from a stream that was
 /// replaced or cancelled while the call was in flight is discarded, never applied.
 /// `ingest` waits for the engine to catch up, which gives a producer that awaits it natural
@@ -263,7 +264,9 @@ public actor TranscriptionSession {
             let locale = self.locale
             let myEpoch = epoch
             do {
-                let newStream = try await withDeadline(policy.startTimeout) { try await engine.makeStream(locale: locale) }
+                let newStream = try await withDeadline(policy.startTimeout, onLate: { await $0.cancel() }) {
+                    try await engine.makeStream(locale: locale)
+                }
                 guard epoch == myEpoch, !isTerminal else {
                     Task { await newStream.cancel() } // the session was cancelled while it started
                     return
@@ -323,12 +326,19 @@ public actor TranscriptionSession {
     /// cancellation keeps running in the background, but it no longer holds up the session, and
     /// anything it returns later is discarded. Cancelling the calling task (session `cancel()`)
     /// resolves the call immediately with `CancellationError` in the same way.
-    private func withDeadline<T: Sendable>(_ timeout: Duration, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+    /// `onLate` receives a value that arrives after the race was already decided (for a stream
+    /// that finished starting too late, it cancels the stream so its model is released).
+    private func withDeadline<T: Sendable>(
+        _ timeout: Duration,
+        onLate: (@Sendable (T) async -> Void)? = nil,
+        _ operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
         let sleep = self.sleep
         let race = DeadlineRace<T>()
         let work = Task {
             do {
-                await race.settle(.success(try await operation()))
+                let value = try await operation()
+                if !(await race.settle(.success(value))) { await onLate?(value) }
             } catch {
                 await race.settle(.failure(error))
             }

@@ -17,8 +17,9 @@
 ///    transcribed word decides what it is:
 ///    - at most `min(seamToleranceFrames, half that word's length)`: a **new word**. Accepted,
 ///      its start clamped to the end of that word so no audio is covered twice
-///      (`acceptedAcrossSeam`). The half-length cap means a re-heard word can never pass as new,
-///      however short it is: hearing the same word again overlaps it by more than half.
+///      (`acceptedAcrossSeam`). The half-length cap means a re-heard word cannot pass as new,
+///      however short it is, provided the engines place its boundaries less than half its
+///      length apart (guaranteed when tolerance + disagreement is below the shortest word).
 ///    - more than that: the **same word heard again**, with a later end, or merged with what
 ///      follows. Dropped. If the part past the watermark is no longer than
 ///      `seamToleranceFrames` (too short to hold a word) it is a plain repeat

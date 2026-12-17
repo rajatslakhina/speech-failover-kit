@@ -321,7 +321,7 @@ private struct FailoverLog: View {
         switch outcome {
         case .replacedBy(let engine, let replayFrom, let lost):
             let base = "\(engine) took over, re-hearing audio from \(time(replayFrom))"
-            guard let lost else { return base + "; everything it needed was still in the replay buffer." }
+            guard let lost else { return base + "; no audio it needed had left the replay buffer." }
             return base + "; \(time(lost.upperBound - lost.lowerBound)) had already left the replay buffer and is declared lost."
         case .replacementFailedToStart(let engine):
             return "\(engine) was chosen next but failed to start."

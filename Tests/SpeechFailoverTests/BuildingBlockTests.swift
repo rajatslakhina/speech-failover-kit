@@ -164,6 +164,36 @@ final class TranscriptLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.gaps, [])
     }
 
+    /// The allowance is exactly half the previous word when that is below the tolerance.
+    func testSeamAllowanceIsCappedAtExactlyHalfThePreviousWord() {
+        var kept = TranscriptLedger(seamToleranceFrames: 800)
+        kept.apply(.finalized([word(0..<800, "a")], through: 800), from: "x", heardThrough: 4000)
+        kept.apply(.finalized([word(400..<2000, "b")], through: 2000), from: "y", heardThrough: 4000)
+        XCTAssertEqual(kept.finalized.map(\.text), ["a", "b"])
+
+        var dropped = TranscriptLedger(seamToleranceFrames: 800)
+        dropped.apply(.finalized([word(0..<800, "a")], through: 800), from: "x", heardThrough: 4000)
+        dropped.apply(.finalized([word(399..<2000, "b")], through: 2000), from: "y", heardThrough: 4000)
+        XCTAssertEqual(dropped.finalized.map(\.text), ["a"])
+        XCTAssertEqual(dropped.droppedStraddling, 1)
+    }
+
+    /// A repeat whose tail past the watermark is exactly the tolerance is a plain repeat; one frame
+    /// more and that tail is declared lost.
+    func testRepeatTailBoundary() {
+        var repeatOnly = TranscriptLedger(seamToleranceFrames: 20)
+        repeatOnly.apply(.finalized([word(0..<100, "a")], through: 100), from: "x", heardThrough: 400)
+        repeatOnly.apply(.finalized([word(10..<120, "a")], through: 120), from: "y", heardThrough: 400)
+        XCTAssertEqual(repeatOnly.droppedDuplicates, 1)
+        XCTAssertEqual(repeatOnly.gaps, [])
+
+        var lostTail = TranscriptLedger(seamToleranceFrames: 20)
+        lostTail.apply(.finalized([word(0..<100, "a")], through: 100), from: "x", heardThrough: 400)
+        lostTail.apply(.finalized([word(10..<121, "a")], through: 121), from: "y", heardThrough: 400)
+        XCTAssertEqual(lostTail.droppedStraddling, 1)
+        XCTAssertEqual(lostTail.gaps, [100..<121])
+    }
+
     func testVolatileWordReachingPastTheWatermarkIsKeptClampedToIt() {
         var ledger = TranscriptLedger()
         ledger.apply(.finalized([word(0..<100, "a")], through: 150), from: "x", heardThrough: 400)

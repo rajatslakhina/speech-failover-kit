@@ -51,6 +51,8 @@ actor Gate {
     private(set) var isWaiting = false
     func open() { isOpen = true }
     func markWaiting() { isWaiting = true }
+    private(set) var hasReturned = false
+    func markReturned() { hasReturned = true }
     func pass() async throws {
         guard !isOpen else { return }
         isWaiting = true
@@ -110,10 +112,20 @@ struct ProbeEngine: TranscriptionEngine {
     var startGate: Gate?
     var hang: Hang?
     var signal: Signal?
+    /// With `startGate`: wait for it while ignoring cancellation, and raise `signal` on entry.
+    var startIgnoresCancellation = false
 
     func makeStream(locale: String) async throws -> any RecognitionStream {
         await probe.made()
-        if let startGate { try await startGate.pass() }
+        if let startGate {
+            if startIgnoresCancellation {
+                await startGate.markWaiting()
+                await signal?.set()
+                while await !startGate.isOpen { try? await Task.sleep(for: .milliseconds(1)) }
+            } else {
+                try await startGate.pass()
+            }
+        }
         if hang == .start {
             await signal?.set()
             try await Task.sleep(for: .seconds(86_400))
@@ -193,6 +205,7 @@ struct LateAnswerStream: RecognitionStream {
         await gate.markWaiting()
         await signal?.set()
         while await !gate.isOpen { try? await Task.sleep(for: .milliseconds(1)) }
+        await gate.markReturned()
         return [.finalized([RecognizedWord(range: chunk.start..<chunk.end, text: "late")], through: chunk.end)]
     }
 

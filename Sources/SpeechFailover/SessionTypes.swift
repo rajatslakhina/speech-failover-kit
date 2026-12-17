@@ -82,8 +82,8 @@ public enum TerminalReason: Sendable, Equatable {
 
 /// What happened after an engine failed. Each failure gets exactly one record.
 public enum FailoverOutcome: Sendable, Equatable {
-    /// `replacement` started and re-heard audio from `replayFrom`: the start of the buffered chunk
-    /// containing the first unsettled frame minus the pre-roll (or the oldest buffered frame). `lostToEviction` is the audio the failed engine
+    /// `replacement` started and re-heard audio from `replayFrom`: the start of the buffered
+    /// chunk containing max(oldest buffered frame, watermark − pre-roll). `lostToEviction` is the audio the failed engine
     /// had not finalized that had already left the replay buffer.
     case replacedBy(EngineID, replayFrom: FramePosition, lostToEviction: Range<FramePosition>?)
     /// The next engine chosen failed to start; its own failure has its own record.

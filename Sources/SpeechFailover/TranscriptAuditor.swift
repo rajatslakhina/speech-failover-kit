@@ -1,11 +1,11 @@
 /// An independent check of a transcript's structure, re-derived from the output alone so it can be
 /// pointed at any transcript (this library's, a naive concatenation, a server's): pass tokens,
 /// gaps and the audio length to `audit(tokens:gaps:audioEnd:settledThrough:)`. It checks
-/// ordering, overlap (the same audio transcribed twice), empty or out-of-range spans, gap
+/// ordering, overlap (the same audio written into the transcript twice), empty or out-of-range spans, gap
 /// disjointness and, for a finished session, that all audio is settled. It cannot tell whether a
 /// word that was spoken is missing; that needs ground truth, which the package's property test has.
 public enum TranscriptViolation: Sendable, Equatable {
-    /// Token `index` overlaps the token before it: the same audio was transcribed twice.
+    /// Token `index` overlaps the token before it: the same audio was written into the transcript twice.
     case duplicatedAudio(tokenIndex: Int)
     /// Token `index` starts before the token before it.
     case outOfOrder(tokenIndex: Int)

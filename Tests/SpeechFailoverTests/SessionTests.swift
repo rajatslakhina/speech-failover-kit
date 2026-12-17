@@ -470,11 +470,14 @@ final class TranscriptionSessionTests: XCTestCase {
             [LateAnswerEngine(id: "stuck", gate: gate, signal: signal), engine("fallback")],
             sleep: { _ in try await signal.wait() })
         let snapshot = try await run(session)
-        await gate.open() // let the abandoned call finally return
         XCTAssertEqual(snapshot.state, .finished("fallback"))
         XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
-        XCTAssertFalse(snapshot.finalized.contains { $0.text == "late" })
         XCTAssertEqual(snapshot.failovers.first?.cause.timedOut, true)
+        await gate.open() // let the abandoned call finally return its answer
+        try await waitUntil { await gate.hasReturned }
+        try await Task.sleep(for: .milliseconds(50))
+        let later = await session.snapshot
+        XCTAssertEqual(later, snapshot, "the abandoned call's late answer changed nothing")
     }
 
     /// The fallback hears "buffer keeps" as one word. It overlaps "buffer", already transcribed,
@@ -566,5 +569,21 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(cancelled.state, .failed(.cancelled))
         XCTAssertEqual(finished, cancelled)
         XCTAssertEqual(cancelled.gaps.last?.upperBound, 3000)
+    }
+
+    /// makeStream misses startTimeout but the engine (ignoring cancellation) still hands back a
+    /// stream later. Nobody uses it, so it must be told to cancel and release its model.
+    func testStreamThatFinishesStartingAfterItsDeadlineIsCancelled() async throws {
+        let gate = Gate()
+        let signal = Signal()
+        let probe = Probe()
+        let session = try makeSession(
+            [ProbeEngine(id: "slow", probe: probe, startGate: gate, signal: signal, startIgnoresCancellation: true), engine("fallback")],
+            sleep: { _ in try await signal.wait() })
+        let snapshot = try await run(session)
+        XCTAssertEqual(snapshot.state, .finished("fallback"))
+        XCTAssertEqual(snapshot.failovers.first?.cause.call, .start)
+        await gate.open()
+        try await waitUntil { await probe.cancelCalls == 1 }
     }
 }
