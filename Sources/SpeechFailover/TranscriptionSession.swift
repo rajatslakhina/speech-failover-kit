@@ -32,6 +32,12 @@ public actor TranscriptionSession {
     private var epoch = 0
     /// End of the audio fed to the current stream. Rewound on failover.
     private var heardThrough: FramePosition = 0
+    /// End of the audio any stream has heard; never rewound. Audio evicted past it was never
+    /// heard by any engine, which is what `overruns` counts.
+    private var heardByAnyEngine: FramePosition = 0
+    /// The failure whose replacement is being started. If `cancel()` arrives meanwhile, it is
+    /// recorded as stopped by cancellation, so every failure keeps exactly one record.
+    private var unresolvedFailure: (engine: EngineID, cause: FailureCause)?
     private var records: [FailoverRecord] = []
     private var failoversUsed = 0
     private var failureCounts: [EngineID: Int] = [:]
@@ -133,7 +139,8 @@ public actor TranscriptionSession {
     public func cancel() async -> SessionSnapshot {
         if !isTerminal {
             closed = true
-            stopRecognition(.cancelled, failure: nil)
+            stopRecognition(.cancelled, failure: unresolvedFailure)
+            unresolvedFailure = nil
             startTask?.cancel()
             pumpTask?.cancel()
             finishTask?.cancel() // a finish() already waiting on the engine is interrupted too
@@ -183,6 +190,7 @@ public actor TranscriptionSession {
                 // cancellation reaching the race.
                 guard epoch == myEpoch else { continue }
                 heardThrough = max(heardThrough, next.end)
+                heardByAnyEngine = max(heardByAnyEngine, heardThrough)
                 apply(events, from: id)
             } catch {
                 guard epoch == myEpoch else { continue }
@@ -268,6 +276,8 @@ public actor TranscriptionSession {
             }
             let locale = self.locale
             let myEpoch = epoch
+            unresolvedFailure = failure
+            defer { unresolvedFailure = nil }
             do {
                 let newStream = try await withDeadline(policy.startTimeout, onLate: { await $0.cancel() }) {
                     try await engine.makeStream(locale: locale)
@@ -283,8 +293,9 @@ public actor TranscriptionSession {
                 if ledger.watermark < oldest {
                     lost = ledger.watermark..<oldest
                     ledger.declareGap(upTo: oldest)
-                    // At the first start no engine had heard that audio: it is an overrun.
-                    if failure == nil { overruns = Saturating.increment(overruns) }
+                    // Part of it no engine ever heard (before the first start, or while engines
+                    // failed to start or were being replaced): that is an overrun.
+                    if heardByAnyEngine < oldest { overruns = Saturating.increment(overruns) }
                 }
                 // Both operands are >= 0, so the subtraction cannot overflow. Replay is whole
                 // chunks, so the engine actually starts hearing at the start of the chunk that

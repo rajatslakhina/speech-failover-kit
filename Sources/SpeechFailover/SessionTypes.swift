@@ -86,7 +86,9 @@ public enum TerminalReason: Sendable, Equatable {
     case cancelled
 }
 
-/// What happened after an engine failed. Each failure gets exactly one record.
+/// What happened after an engine failed. Each failure gets exactly one record; a failure whose
+/// replacement was still starting when the session was cancelled is recorded as
+/// `recognitionStopped(.cancelled)`.
 public enum FailoverOutcome: Sendable, Equatable {
     /// `replacement` started and re-heard audio from `replayFrom`: the start of the buffered
     /// chunk containing max(oldest buffered frame, watermark − pre-roll). `lostToEviction` is the audio the failed engine

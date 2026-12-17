@@ -92,6 +92,7 @@ final class TranscriptionSessionTests: XCTestCase {
         // Primary finalized through 6000; the buffer holds only 8500..<9500 when it crashes.
         XCTAssertEqual(snapshot.gaps, [6000..<8500])
         XCTAssertEqual(snapshot.lostFrames, 2500)
+        XCTAssertEqual(snapshot.overruns, 0, "the primary had heard that audio: a loss at failover, not an overrun")
         var expected = sentence
         expected.removeSubrange(4...5) // "audio" (6250..<7250) and "the" (7750..<8750) overlap the gap
         XCTAssertEqual(snapshot.finalized.map(\.text), expected)
@@ -637,7 +638,37 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(snapshot.state, .failed(.cancelled))
         let thirdStarts = await thirdProbe.makeCalls
         XCTAssertEqual(thirdStarts, 0, "no engine is tried after cancel")
-        XCTAssertEqual(snapshot.failovers.count, 0, "the primary's failure was never resolved, so it has no record")
+        XCTAssertEqual(snapshot.failovers.count, 1, "the primary's failure still gets its one record")
+        XCTAssertEqual(snapshot.failovers.first?.failed, "primary")
+        XCTAssertEqual(snapshot.failovers.first?.cause.call, .feed)
+        XCTAssertEqual(snapshot.failovers.first?.outcome, .recognitionStopped(.cancelled))
+    }
+
+    /// The first engine fails to start, and while the second is starting a producer that does not
+    /// await `ingest` overflows the buffer. No engine ever heard the evicted audio, so it is an
+    /// overrun as well as a declared loss.
+    func testAudioEvictedWhileNoEngineHasHeardItIsAnOverrun() async throws {
+        let gate = Gate()
+        let policy = FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(60), replayBufferFrames: 1000, replayPrerollFrames: 0)
+        let session = try makeSession([
+            engine("primary", faults: [.failsToStart]),
+            ProbeEngine(id: "fallback", probe: Probe(), startGate: gate),
+        ], policy: policy)
+        let starter = Task { await session.start() }
+        try await waitUntil { await gate.isWaiting }
+        var producers: [Task<Void, any Error>] = []
+        for index in Int64(0)..<4 {
+            producers.append(Task { try await session.ingest(AudioChunk(start: index * 500, frameCount: 500)) })
+            try await waitUntil { await session.snapshot.audioEnd == (index + 1) * 500 }
+        }
+        await gate.open()
+        await starter.value
+        for producer in producers { try await producer.value }
+        let snapshot = await session.finish()
+        XCTAssertEqual(snapshot.overruns, 1)
+        XCTAssertEqual(snapshot.gaps.first, 0..<1000)
+        XCTAssertEqual(snapshot.failovers.first?.outcome, .replacedBy("fallback", replayFrom: 1000, lostToEviction: 0..<1000))
+        XCTAssertTrue(snapshot.isFullyAccounted)
     }
 
     /// A source that skips audio is not an overrun: nothing was evicted unheard.
