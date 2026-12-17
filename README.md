@@ -94,7 +94,7 @@ Every dropped word therefore either repeats audio already in the transcript or l
 - **Rejected: restart recognition "from now".** Simple, and it silently loses the whole finalization lag on every failure; the slower an engine finalizes, the more each failover drops.
 - **Rejected: run two engines in parallel and merge.** It removes the seam but doubles memory and power for the whole session on a phone, to protect against a rare event. Replay pays only when a failure happens.
 - **Bounded buffer instead of keeping all audio.** Memory is bounded by `replayBufferFrames` (10 s of 16 kHz mono `Float` samples is 640 KB). The cost is that a failover after a long unfinalized stretch declares loss; size the buffer above your slowest engine's finalization lag plus the pre-roll.
-- **One watermark, no gaps ahead of it.** When a stuck engine is outrun and audio is evicted before it heard it, the gap is declared from the watermark, so audio the engine heard but had not finalized is declared lost with it. Keeping gaps ahead of the watermark would save those words at the cost of a much harder invariant; overruns only happen to producers that do not await `ingest`.
+- **One watermark, no gaps ahead of it.** When a stuck engine is outrun and audio is evicted before it heard it, the gap is declared from the watermark, so audio the engine heard but had not finalized is declared lost with it. Keeping gaps ahead of the watermark would save those words at the cost of a much harder invariant; overruns happen only to producers that do not await `ingest`, or that ingest more than the buffer holds before `start()`.
 - **Failure budget per session.** Without `maxFailovers`, a device that cannot run any engine cycles forever. With it, the session stops and declares the rest lost: a bounded, explained failure.
 - **Pull-style `feed` returning events, and a polled `snapshot`.** Real recognisers are push-based; an adapter buffers their callbacks between `feed` calls. Pull keeps the ordering argument simple: the live stream never has two calls in flight (an abandoned call may still be running in the background). For the same reason the session exposes `snapshot` to poll (the demo reads it after every chunk) rather than a stream of events; a bounded latest-value stream is a natural addition.
 
@@ -126,7 +126,7 @@ Not part of the package and not compiled here; a sketch of where each piece of a
 - **Discontinuities are treated as audio.** A source that skips frames produces a jump; if that stretch ends up unsettled, it is counted in the lost seconds although nothing was ever captured there (`sourceDiscontinuities` counts the jumps).
 - **Snapshots copy the transcript.** `snapshot` returns the whole transcript; a snapshot held while the session appends makes the next append copy it. Poll at UI rate, not per word, for long dictations.
 - **Word timing must be engine-consistent.** The watermark rule assumes engines report word ranges on the same audio clock. An engine with a constant offset needs an adapter that corrects it.
-- **`ingest` gives backpressure only to a producer that awaits it.** A producer that does not await can outrun a stuck engine, or a replacement that is still starting; audio evicted before any engine heard it is declared lost and counted in `overruns`.
+- **`ingest` gives backpressure only to a producer that awaits it.** A producer that does not await can outrun a stuck engine, or a replacement that is still starting; audio evicted before any engine heard it is declared lost and counted in `overruns`. Audio ingested before `start()` is only buffered (no backpressure yet), so whatever the buffer cannot hold by then is evicted unheard and counted the same way.
 - **Platforms:** iOS 17 and macOS 14, the two CI builds. Swift 6 tools and language mode.
 
 ## Verification
@@ -155,7 +155,7 @@ python3 scripts/mutation-test.py   # builds and tests all 55 mutants, one at a t
 ## Use it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/speech-failover-kit.git", from: "1.1.8")
+.package(url: "https://github.com/rajatslakhina/speech-failover-kit.git", from: "1.1.9")
 ```
 
 Products: `SpeechFailover` (core, no UI) and `SpeechFailoverUI` (SwiftUI views).
