@@ -5,15 +5,25 @@ to fail for every mutant. Run from the package root: python3 scripts/mutation-te
 Each mutant is applied to a scratch copy of the package, so the working tree is never modified.
 Each mutant must compile; a mutant that does not compile is reported as a setup error, not
 counted as killed. Exit status is non-zero if any mutant survives or fails to compile.
+
+A test run is stopped when it passes TEST_TIMEOUT seconds or its processes together use more than
+MUTATION_MEM_LIMIT_GB of memory (default 6): some mutants hang or grow without bound, and one
+such run once grew to 85 GB. Stopping a run kills every process it started, not only its process
+group, because `swift test` starts xctest in a group of its own.
 """
+import ctypes
 import os
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 SRC = "Sources/SpeechFailover/"
+SCRATCH_PREFIX = "sfk-mutation-"
+TEST_TIMEOUT = 120
+MEM_LIMIT_BYTES = int(float(os.environ.get("MUTATION_MEM_LIMIT_GB", "6")) * 1024 ** 3)
 
 # (file, exact original text, replacement, what the mutant breaks)
 MUTANTS = [
@@ -120,17 +130,138 @@ def builds(root: str) -> bool:
     return result.returncode == 0
 
 
+def process_table():
+    """(pid, ppid, command line) for every live process; zombies are skipped, as they hold no
+    memory and a kill would always "succeed" on them."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,stat=,command="], capture_output=True, text=True).stdout
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) >= 3 and parts[0].isdigit() and parts[1].isdigit() and not parts[2].startswith("Z"):
+            rows.append((int(parts[0]), int(parts[1]), parts[3] if len(parts) > 3 else ""))
+    return rows
+
+
+def run_processes(root: str, pid=None) -> set:
+    """Processes started for one run: descendants of pid, plus anything whose command line names the
+    scratch copy (xctest runs the bundle by path and outlives swift-test if swift-test dies first)."""
+    rows = process_table()
+    found = {p for p, _, command in rows if root in command and p != os.getpid()}
+    if pid is not None:
+        if any(p == pid for p, _, _ in rows):
+            found.add(pid)
+        children = {}
+        for p, parent, _ in rows:
+            children.setdefault(parent, []).append(p)
+        stack = [pid]
+        while stack:
+            for child in children.get(stack.pop(), []):
+                if child not in found:
+                    found.add(child)
+                    stack.append(child)
+    return found
+
+
+_libproc = ctypes.CDLL("/usr/lib/libproc.dylib") if sys.platform == "darwin" else None
+
+
+def footprint(pid: int) -> int:
+    """Bytes of memory a process holds, counting compressed and swapped pages (resident size does
+    not: the 85 GB runaway showed a few hundred MB resident)."""
+    if _libproc is not None:
+        info = (ctypes.c_uint64 * 32)()
+        if _libproc.proc_pid_rusage(pid, 0, ctypes.byref(info)) == 0:
+            return info[9]  # rusage_info_v0.ri_phys_footprint (after the 16-byte uuid and 7 fields)
+        return 0
+    try:
+        with open(f"/proc/{pid}/status") as handle:
+            for line in handle:
+                if line.startswith(("VmRSS:", "VmSwap:")):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def kill_run(root: str, pid=None) -> None:
+    """SIGKILL every process of a run until none is left."""
+    for _ in range(20):
+        victims = run_processes(root, pid)
+        if pid is not None:
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        alive = False
+        for victim in victims:
+            try:
+                os.kill(victim, signal.SIGKILL)
+                alive = True
+            except OSError:
+                pass
+        if not alive:
+            return
+        time.sleep(0.2)
+
+
+def reap_abandoned_runs() -> None:
+    """Kill test processes left by an earlier run of this script that died without cleaning up."""
+    marker = os.path.join(tempfile.gettempdir(), SCRATCH_PREFIX)
+    for pid, _, command in process_table():
+        if pid == os.getpid():
+            continue
+        for real in (marker, os.path.realpath(tempfile.gettempdir()) + "/" + SCRATCH_PREFIX):
+            at = command.find(real)
+            if at < 0:
+                continue
+            owner = command[at + len(real):].split("-", 1)[0]
+            if owner.isdigit() and not pid_alive(int(owner)):
+                print(f"killing pid {pid} left over from an earlier run (owner {owner} is gone)")
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+            break
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
 def run_tests(root: str) -> bool:
-    """True if the suite passes. A suite that hangs past the timeout counts as failing: some
-    mutants make a test wait forever on an engine call that never returns."""
+    """True if the suite passes. A suite that hangs past the timeout, or grows past the memory
+    limit, counts as failing: some mutants make a test wait forever on an engine call that never
+    returns, and one lets the replay buffer grow without bound."""
     process = subprocess.Popen(["swift", "test", "--skip-build"], cwd=root, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + TEST_TIMEOUT
     try:
-        return process.wait(timeout=120) == 0
-    except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)  # the test runner and every child it started
+        while True:
+            try:
+                code = process.wait(timeout=0.5)
+                kill_run(root)  # a passing swift-test can still leave an xctest behind
+                return code == 0
+            except subprocess.TimeoutExpired:
+                pass
+            used = sum(footprint(p) for p in run_processes(root, process.pid))
+            if used > MEM_LIMIT_BYTES:
+                print(f"     test run stopped at {used / 1024 ** 3:.1f} GB (limit {MEM_LIMIT_BYTES / 1024 ** 3:.1f} GB)")
+                return False
+            if time.monotonic() > deadline:
+                return False
+    finally:
+        kill_run(root, process.pid)
         process.wait()
-        return False
+
+
+def _exit_on_signal(signum, _frame):
+    raise SystemExit(128 + signum)  # unwinds through run_tests and main, which kill the test run
 
 
 def main() -> int:
@@ -146,36 +277,46 @@ def main() -> int:
     version = subprocess.run(["swift", "--version"], capture_output=True, text=True).stdout.strip().splitlines()
     print(f"commit: {head}")
     print(f"toolchain: {version[0] if version else 'unknown'}")
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, _exit_on_signal)
+    reap_abandoned_runs()
     survivors = []
-    with tempfile.TemporaryDirectory() as scratch:
+    with tempfile.TemporaryDirectory(prefix=f"{SCRATCH_PREFIX}{os.getpid()}-") as scratch:
         root = os.path.join(scratch, "pkg")
-        shutil.copytree(here, root, ignore=shutil.ignore_patterns(".build", ".git", ".swiftpm"))
-        if not (builds(root) and run_tests(root)):
-            print("baseline tests fail; fix them before mutating")
-            return 2
-        for index, (name, original, replacement, meaning) in enumerate(MUTANTS, start=1):
-            path = os.path.join(root, SRC, name)
-            with open(path) as handle:
-                source = handle.read()
-            if source.count(original) != 1:
-                print(f"[{index:02d}] SETUP ERROR: pattern not found exactly once in {name}: {meaning}")
-                survivors.append(meaning)
-                continue
-            with open(path, "w") as handle:
-                handle.write(source.replace(original, replacement))
-            if not builds(root):
-                # A mutant that does not compile proves nothing about the tests.
-                with open(path, "w") as handle:
-                    handle.write(source)
-                print(f"[{index:02d}] SETUP ERROR: mutant does not compile: {meaning}")
-                survivors.append(meaning)
-                continue
-            killed = not run_tests(root)
+        try:
+            return mutate(here, root, survivors)
+        finally:
+            kill_run(root)
+
+
+def mutate(here: str, root: str, survivors: list) -> int:
+    shutil.copytree(here, root, ignore=shutil.ignore_patterns(".build", ".git", ".swiftpm"))
+    if not (builds(root) and run_tests(root)):
+        print("baseline tests fail; fix them before mutating")
+        return 2
+    for index, (name, original, replacement, meaning) in enumerate(MUTANTS, start=1):
+        path = os.path.join(root, SRC, name)
+        with open(path) as handle:
+            source = handle.read()
+        if source.count(original) != 1:
+            print(f"[{index:02d}] SETUP ERROR: pattern not found exactly once in {name}: {meaning}")
+            survivors.append(meaning)
+            continue
+        with open(path, "w") as handle:
+            handle.write(source.replace(original, replacement))
+        if not builds(root):
+            # A mutant that does not compile proves nothing about the tests.
             with open(path, "w") as handle:
                 handle.write(source)
-            print(f"[{index:02d}] {'killed  ' if killed else 'SURVIVED'} {meaning}")
-            if not killed:
-                survivors.append(meaning)
+            print(f"[{index:02d}] SETUP ERROR: mutant does not compile: {meaning}")
+            survivors.append(meaning)
+            continue
+        killed = not run_tests(root)
+        with open(path, "w") as handle:
+            handle.write(source)
+        print(f"[{index:02d}] {'killed  ' if killed else 'SURVIVED'} {meaning}")
+        if not killed:
+            survivors.append(meaning)
     print(f"\n{len(MUTANTS) - len(survivors)} of {len(MUTANTS)} mutants killed")
     return 1 if survivors else 0
 

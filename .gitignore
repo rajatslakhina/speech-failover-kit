@@ -6,3 +6,4 @@ xcuserdata/
 DerivedData/
 *.xcuserstate
 Package.resolved
+__pycache__/
