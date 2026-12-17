@@ -75,7 +75,7 @@ MUTANTS = [
      "audio accepted after recognition stopped is left unsettled until finish"),
     ("TranscriptionSession.swift", "        await startTask?.value\n        while let running = pumpTask", "        while let running = pumpTask",
      "finish() during start settles early and the engine writes afterwards"),
-    ("TranscriptionSession.swift", "                guard epoch == myEpoch else { continue }\n                await failOver(", "                await failOver(",
+    ("TranscriptionSession.swift", "                guard epoch == myEpoch else { continue }\n                await failOver(from: id, cause: FailureCause(call: .feed", "                await failOver(from: id, cause: FailureCause(call: .feed",
      "a cancelled call's failure starts a replacement engine"),
     ("TranscriptionSession.swift", "if failure == nil { overruns = Saturating.increment(overruns) }", "",
      "audio evicted before start is not counted as an overrun"),
