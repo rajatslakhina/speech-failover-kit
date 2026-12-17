@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  macos:
+    name: Build and test (macOS, warnings are errors)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain
+        run: xcodebuild -version && swift --version
+      - name: Build
+        run: swift build -Xswiftc -warnings-as-errors
+      - name: Test
+        run: swift test -Xswiftc -warnings-as-errors
+
+  mutation:
+    name: Mutation check (every mutant must fail the tests)
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run mutants
+        run: python3 -u scripts/mutation-test.py
+
+  ios:
+    name: Build both modules for iOS Simulator
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build
+        run: xcodebuild build -scheme SpeechFailover-Package -destination 'generic/platform=iOS Simulator' SWIFT_TREAT_WARNINGS_AS_ERRORS=YES

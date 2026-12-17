@@ -1,0 +1,284 @@
+/// One dictation session that survives its speech engine failing.
+///
+/// Audio goes into a bounded replay buffer, then to the current engine. When the engine throws, or
+/// a call runs past `FailoverPolicy.callTimeout`, the session asks the router for the next engine,
+/// rewinds to the transcript watermark (minus a short pre-roll for acoustic context) and replays
+/// the buffered audio the failed engine never finalized. Words the new engine re-recognises behind the watermark are dropped by the ledger,
+/// so nothing is duplicated; audio that already left the buffer is declared lost, so nothing is
+/// silently missing. After `finish()`, `SessionSnapshot.isFullyAccounted` is `true`.
+///
+/// Concurrency: all engine calls are made by one task at a time (`drain`, or `finish` after the
+/// drain has stopped), so the stream, the read position and the ledger are never mutated by two
+/// interleaved calls. `ingest` waits for the drain, which gives a producer that awaits `ingest`
+/// natural backpressure; a producer that does not await can outrun the engine, and audio evicted
+/// before it was heard is declared lost (counted in `overruns`).
+public actor TranscriptionSession {
+    private let engines: [any TranscriptionEngine]
+    private let locale: String
+    private let policy: FailoverPolicy
+    private let router: EngineRouter
+    private let conditions: @Sendable () -> DeviceConditions
+    private let sleep: @Sendable (Duration) async throws -> Void
+
+    private var buffer: AudioRingBuffer
+    private var ledger = TranscriptLedger()
+    private var state: SessionState = .idle
+    private var stream: (any RecognitionStream)?
+    /// End of the audio fed to the current stream. Rewound to the watermark on failover.
+    private var heardThrough: FramePosition = 0
+    private var records: [FailoverRecord] = []
+    private var failoversUsed = 0
+    private var failureCounts: [EngineID: Int] = [:]
+    private var exhausted: Set<EngineID> = []
+    private var lastRouting: RoutingDecision?
+    private var clampedFinalizations = 0
+    private var overruns = 0
+    private var started = false
+    private var closed = false
+    private var finished = false
+    // A stored task referencing `self` is a cycle only while the task runs: `drain` clears it.
+    private var pumpTask: Task<Void, Never>?
+    private var finishTask: Task<SessionSnapshot, Never>?
+    // `finish()` waits for this, so a `finish()` that arrives while the first engine is still
+    // starting cannot settle the transcript and then have the engine write into it afterwards.
+    private var startTask: Task<Void, Never>?
+
+    /// - Parameters:
+    ///   - engines: candidates in priority order. IDs must be unique.
+    ///   - conditions: read each time an engine is chosen, so routing sees the device as it is
+    ///     at that moment (memory freed, phone cooled down).
+    ///   - sleep: the timer behind `callTimeout`; injectable so tests can fire it deterministically.
+    public init(
+        engines: [any TranscriptionEngine],
+        locale: String,
+        policy: FailoverPolicy = FailoverPolicy(),
+        router: EngineRouter = EngineRouter(),
+        conditions: @escaping @Sendable () -> DeviceConditions,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    ) throws {
+        try policy.validate()
+        var seen: Set<EngineID> = []
+        for engine in engines where !seen.insert(engine.id).inserted {
+            throw SpeechFailoverError.duplicateEngineID(engine.id)
+        }
+        self.engines = engines
+        self.locale = locale
+        self.policy = policy
+        self.router = router
+        self.conditions = conditions
+        self.sleep = sleep
+        self.buffer = try AudioRingBuffer(capacityFrames: policy.replayBufferFrames)
+    }
+
+    // MARK: Public API
+
+    /// Chooses the first engine and starts feeding any audio already ingested. Calling it again,
+    /// or after `finish()`, does nothing.
+    public func start() async {
+        guard !started, !closed else { return }
+        started = true
+        let task = Task {
+            await self.activate(after: nil)
+            await self.pump()
+        }
+        startTask = task
+        await task.value
+    }
+
+    /// Accepts the next chunk of audio and, once the session is started, returns when the engine
+    /// has caught up with it (before `start()` the chunk is only buffered). Throws only for invalid
+    /// audio or a closed session; engine failures are handled by failover.
+    public func ingest(_ chunk: AudioChunk) async throws {
+        guard !closed else { throw SpeechFailoverError.sessionClosed }
+        try buffer.append(chunk)
+        if case .failed = state {
+            ledger.declareGap(upTo: buffer.end)
+            return
+        }
+        guard started else { return }
+        await pump()
+    }
+
+    /// Lets the engine finalize what it heard, declares anything left unsettled as lost, and
+    /// returns the final snapshot. Safe to call more than once; later calls return the same result.
+    public func finish() async -> SessionSnapshot {
+        if let finishTask { return await finishTask.value }
+        closed = true
+        let task = Task { await self.runFinish() }
+        finishTask = task
+        return await task.value
+    }
+
+    public var snapshot: SessionSnapshot { makeSnapshot() }
+
+    // MARK: Feeding
+
+    private func pump() async {
+        if pumpTask == nil {
+            pumpTask = Task { await self.drain() }
+        }
+        await pumpTask?.value
+    }
+
+    private func drain() async {
+        while case .running(let id) = state, let stream {
+            guard let next = buffer.firstChunk(endingAfter: heardThrough) else { break }
+            if next.start > heardThrough, heardThrough < buffer.evictedThrough {
+                // Audio between here and `next` was evicted before this engine heard it.
+                overruns = Saturating.increment(overruns)
+                ledger.declareGap(upTo: next.start)
+            }
+            do {
+                let events = try await withDeadline { try await stream.feed(next) }
+                heardThrough = max(heardThrough, next.end)
+                apply(events, from: id)
+            } catch {
+                await failOver(from: id, cause: FailureCause(call: .feed, error: error))
+            }
+        }
+        pumpTask = nil
+    }
+
+    private func runFinish() async -> SessionSnapshot {
+        await startTask?.value
+        while let running = pumpTask { await running.value }
+        if !started { state = .failed(.notStarted) }
+        while case .running = state {
+            await pump() // re-feeds replayed audio if the previous iteration failed over
+            guard case .running(let id) = state, let stream else { break }
+            do {
+                let events = try await withDeadline { try await stream.finish() }
+                apply(events, from: id)
+                self.stream = nil
+                state = .finished(id)
+            } catch {
+                await failOver(from: id, cause: FailureCause(call: .finish, error: error))
+            }
+        }
+        ledger.clearVolatile()
+        ledger.declareGap(upTo: buffer.end) // whatever no engine finalized
+        finished = true
+        return makeSnapshot()
+    }
+
+    private func apply(_ events: [RecognitionEvent], from engine: EngineID) {
+        for event in events where ledger.apply(event, from: engine, heardThrough: heardThrough) {
+            clampedFinalizations = Saturating.increment(clampedFinalizations)
+        }
+    }
+
+    // MARK: Failover
+
+    private func failOver(from failed: EngineID, cause: FailureCause) async {
+        stream = nil
+        ledger.clearVolatile()
+        await activate(after: (failed, cause))
+    }
+
+    /// Starts the best eligible engine. Loops while engines fail to start, recording each failure
+    /// once, until one starts or recognition has to stop.
+    private func activate(after initialFailure: (engine: EngineID, cause: FailureCause)?) async {
+        var failure = initialFailure
+        while true {
+            if let failure {
+                let count = Saturating.increment(failureCounts[failure.engine, default: 0])
+                failureCounts[failure.engine] = count
+                if count >= policy.failuresPerEngine { exhausted.insert(failure.engine) }
+                guard failoversUsed < policy.maxFailovers else {
+                    stopRecognition(.failoverBudgetExhausted, failure: failure)
+                    return
+                }
+                failoversUsed += 1
+            }
+            let decision = router.route(engines, locale: locale, conditions: conditions(), exhausted: exhausted)
+            lastRouting = decision
+            guard let chosen = decision.eligible.first,
+                  let engine = engines.first(where: { $0.id == chosen }) else {
+                stopRecognition(.noEligibleEngine, failure: failure)
+                return
+            }
+            let locale = self.locale
+            do {
+                let newStream = try await withDeadline { try await engine.makeStream(locale: locale) }
+                // Rewind. Audio the failed engine never finalized is replayed if still buffered;
+                // the part already evicted is declared lost, never skipped silently.
+                let oldest = buffer.oldestRetained
+                var lost: Range<FramePosition>?
+                if ledger.watermark < oldest {
+                    lost = ledger.watermark..<oldest
+                    ledger.declareGap(upTo: oldest)
+                }
+                // Both operands are >= 0, so the subtraction cannot overflow. Replay is whole
+                // chunks, so the engine actually starts hearing at the start of the chunk that
+                // contains `target`; record that, not the target.
+                let target = max(oldest, ledger.watermark - policy.replayPrerollFrames)
+                let replayStart = min(target, buffer.firstChunk(endingAfter: target)?.start ?? target)
+                heardThrough = replayStart
+                stream = newStream
+                state = .running(chosen)
+                if let failure {
+                    records.append(FailoverRecord(
+                        failed: failure.engine, cause: failure.cause, audioEnd: buffer.end,
+                        outcome: .replacedBy(chosen, replayFrom: replayStart, lostToEviction: lost)))
+                }
+                return
+            } catch {
+                if let failure {
+                    records.append(FailoverRecord(
+                        failed: failure.engine, cause: failure.cause, audioEnd: buffer.end,
+                        outcome: .replacementFailedToStart(chosen)))
+                }
+                failure = (chosen, FailureCause(call: .start, error: error))
+            }
+        }
+    }
+
+    private func stopRecognition(_ reason: TerminalReason, failure: (engine: EngineID, cause: FailureCause)?) {
+        stream = nil
+        state = .failed(reason)
+        ledger.clearVolatile()
+        ledger.declareGap(upTo: buffer.end)
+        if let failure {
+            records.append(FailoverRecord(
+                failed: failure.engine, cause: failure.cause, audioEnd: buffer.end,
+                outcome: .recognitionStopped(reason)))
+        }
+    }
+
+    /// Runs `operation`, or throws `SpeechFailoverError.timedOut` if `callTimeout` passes first.
+    /// The loser is cancelled; an engine that ignores cancellation keeps this call waiting.
+    private func withDeadline<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
+        let timeout = policy.callTimeout
+        let sleep = self.sleep
+        return try await withThrowingTaskGroup(of: T?.self) { group in
+            group.addTask { try await operation() }
+            group.addTask {
+                try await sleep(timeout)
+                return nil
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next(), let value = first else {
+                throw SpeechFailoverError.timedOut
+            }
+            return value
+        }
+    }
+
+    private func makeSnapshot() -> SessionSnapshot {
+        SessionSnapshot(
+            state: state,
+            isFinished: finished,
+            finalized: ledger.finalized,
+            volatile: ledger.volatile,
+            gaps: ledger.gaps,
+            watermark: ledger.watermark,
+            audioEnd: buffer.end,
+            failovers: records,
+            lastRouting: lastRouting,
+            droppedBehindWatermark: ledger.droppedBehindWatermark,
+            droppedMalformed: ledger.droppedMalformed,
+            clampedFinalizations: clampedFinalizations,
+            overruns: overruns,
+            sourceDiscontinuities: buffer.discontinuities)
+    }
+}

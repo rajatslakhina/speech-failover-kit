@@ -1,0 +1,90 @@
+import XCTest
+@testable import SpeechFailover
+
+private let plainCapabilities = EngineCapabilities(locales: ["en-US"], residentMemoryMB: 100, requiresInstalledAsset: false, isThermallyHeavy: false)
+
+/// Behaves like a `ScriptedEngine` until it is fed audio past `hangAfter`, then never returns
+/// (until cancelled) and raises `signal` so the test's timer fires exactly then.
+struct HangingEngine: TranscriptionEngine {
+    let id: EngineID
+    let capabilities = plainCapabilities
+    let hangAfter: FramePosition
+    let signal: Signal
+
+    func makeStream(locale: String) async throws -> any RecognitionStream {
+        HangingStream(inner: ScriptedStream(id: id, words: script(sentence), lag: 1500, faults: []), hangAfter: hangAfter, signal: signal)
+    }
+}
+
+struct HangingStream: RecognitionStream {
+    let inner: ScriptedStream
+    let hangAfter: FramePosition
+    let signal: Signal
+
+    func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent] {
+        if chunk.end > hangAfter {
+            await signal.set()
+            try await Task.sleep(for: .seconds(86_400))
+            return []
+        }
+        return try await inner.feed(chunk)
+    }
+
+    func finish() async throws -> [RecognitionEvent] { try await inner.finish() }
+}
+
+/// Claims every feed finalizes all audio up to `FramePosition.max`.
+struct OverclaimingEngine: TranscriptionEngine {
+    let id: EngineID = "overclaiming"
+    let capabilities = plainCapabilities
+
+    func makeStream(locale: String) async throws -> any RecognitionStream { OverclaimingStream() }
+}
+
+struct OverclaimingStream: RecognitionStream {
+    func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent] { [.finalized([], through: .max)] }
+    func finish() async throws -> [RecognitionEvent] { [.finalized([], through: .max)] }
+}
+
+actor Gate {
+    private(set) var isOpen = false
+    private(set) var isWaiting = false
+    func open() { isOpen = true }
+    func pass() async throws {
+        guard !isOpen else { return }
+        isWaiting = true
+        while !isOpen { try await Task.sleep(for: .milliseconds(1)) }
+    }
+}
+
+/// A scripted engine (lag 0) whose first `feed` blocks until the test opens the gate.
+struct GatedEngine: TranscriptionEngine {
+    let id: EngineID = "gated"
+    let capabilities = plainCapabilities
+    let gate: Gate
+
+    func makeStream(locale: String) async throws -> any RecognitionStream {
+        GatedStream(inner: ScriptedStream(id: id, words: script(sentence), lag: 0, faults: []), gate: gate)
+    }
+}
+
+struct GatedStream: RecognitionStream {
+    let inner: ScriptedStream
+    let gate: Gate
+
+    func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent] {
+        try await gate.pass()
+        return try await inner.feed(chunk)
+    }
+
+    func finish() async throws -> [RecognitionEvent] { try await inner.finish() }
+}
+
+/// Polls `condition` until it holds, failing the test after five seconds.
+func waitUntil(_ condition: @Sendable () async -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+    for _ in 0..<5000 {
+        if await condition() { return }
+        try await Task.sleep(for: .milliseconds(1))
+    }
+    XCTFail("condition never became true", file: file, line: line)
+}
