@@ -671,6 +671,38 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertTrue(snapshot.isFullyAccounted)
     }
 
+    /// Replay audio the failed engine had heard, evicted by a producer that does not await before
+    /// the replacement re-heard it, is declared lost but is not an overrun: an engine heard it.
+    func testReplayAudioEvictedBeforeTheReplacementReheardItIsNotAnOverrun() async throws {
+        let gate = Gate()
+        let policy = FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(60), replayBufferFrames: 2000, replayPrerollFrames: 0)
+        let session = try makeSession([
+            engine("primary", faults: [.throwsOnFeed(atFrame: 3000)]),
+            GatedEngine(gate: gate),
+        ], policy: policy)
+        await session.start()
+        try await feed(session, to: 3000)
+        var producers: [Task<Void, any Error>] = []
+        producers.append(Task { try await session.ingest(AudioChunk(start: 3000, frameCount: 500)) })
+        try await waitUntil { await gate.isWaiting } // the replacement's first replay feed is held
+        let replayFrom = await session.snapshot.failovers.first.flatMap { record -> FramePosition? in
+            if case .replacedBy(_, let from, _) = record.outcome { return from }
+            return nil
+        }
+        XCTAssertNotNil(replayFrom)
+        for index in Int64(7)..<10 {
+            producers.append(Task { try await session.ingest(AudioChunk(start: index * 500, frameCount: 500)) })
+            try await waitUntil { await session.snapshot.audioEnd == (index + 1) * 500 }
+        }
+        await gate.open()
+        for producer in producers { try await producer.value }
+        let snapshot = await session.finish()
+        XCTAssertGreaterThan(snapshot.lostFrames, 0, "evicted replay audio is declared lost")
+        XCTAssertEqual(snapshot.overruns, 0, "the primary had heard everything that was evicted")
+        XCTAssertTrue(snapshot.isFullyAccounted)
+        XCTAssertEqual(TranscriptAuditor.audit(snapshot), [])
+    }
+
     /// A source that skips audio is not an overrun: nothing was evicted unheard.
     func testSourceDiscontinuityIsNotAnOverrun() async throws {
         let session = try makeSession([engine("primary")])

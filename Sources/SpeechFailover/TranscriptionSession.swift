@@ -178,8 +178,10 @@ public actor TranscriptionSession {
                 // declaration starts at the watermark, not at `heardThrough`: the ledger keeps one
                 // watermark and no gaps ahead of it, so audio this engine heard but had not
                 // finalized is declared lost too (its words, if finalized later, are counted in
-                // `droppedInsideGaps`).
-                overruns = Saturating.increment(overruns)
+                // `droppedInsideGaps`). It is an overrun only if no engine ever heard it: replay
+                // audio a failed engine had heard, evicted before its replacement re-heard it, is
+                // a loss at failover, not an overrun.
+                if heardByAnyEngine < gapEnd { overruns = Saturating.increment(overruns) }
                 ledger.declareGap(upTo: gapEnd)
             }
             let myEpoch = epoch

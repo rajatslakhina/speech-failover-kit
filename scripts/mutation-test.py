@@ -121,6 +121,8 @@ MUTANTS = [
      "finish() during start settles early and the engine writes afterwards"),
     ("TranscriptionSession.swift", "                guard epoch == myEpoch else { continue }\n                await failOver(from: id, cause: FailureCause(call: .feed", "                await failOver(from: id, cause: FailureCause(call: .feed",
      "a cancelled call's failure starts a replacement engine"),
+    ("TranscriptionSession.swift", "if heardByAnyEngine < gapEnd { overruns = Saturating.increment(overruns) }",
+     "overruns = Saturating.increment(overruns)", "replay audio the failed engine had heard is counted as an overrun"),
     ("TranscriptionSession.swift", "if heardByAnyEngine < oldest { overruns = Saturating.increment(overruns) }", "",
      "audio evicted before start is not counted as an overrun"),
     ("TranscriptionSession.swift", "                heardByAnyEngine = max(heardByAnyEngine, heardThrough)\n", "",
