@@ -52,14 +52,15 @@ public actor TranscriptionSession {
     ///   - engines: candidates in priority order. IDs must be unique.
     ///   - conditions: read each time an engine is chosen, so routing sees the device as it is
     ///     at that moment (memory freed, phone cooled down).
-    ///   - sleep: the timer behind the deadlines; injectable so tests decide when it fires.
+    ///   - sleep: the timer behind the deadlines; `nil` means `Task.sleep(for:)`. Injectable so
+    ///     tests decide when it fires.
     public init(
         engines: [any TranscriptionEngine],
         locale: String,
         policy: FailoverPolicy = FailoverPolicy(),
         router: EngineRouter = EngineRouter(),
         conditions: @escaping @Sendable () -> DeviceConditions,
-        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        sleep: (@Sendable (Duration) async throws -> Void)? = nil
     ) throws {
         try policy.validate()
         var seen: Set<EngineID> = []
@@ -71,8 +72,15 @@ public actor TranscriptionSession {
         self.policy = policy
         self.router = router
         self.conditions = conditions
-        self.sleep = sleep
+        // The real timer is built here rather than as a closure literal in the default argument:
+        // with the Swift 6.3.3 toolchain (Xcode 26.6), calling that default-argument closure from
+        // the deadline's timer task aborted with "freed pointer was not the last allocation".
+        self.sleep = sleep ?? Self.realTimer
         self.buffer = try AudioRingBuffer(capacityFrames: policy.replayBufferFrames)
+    }
+
+    private static func realTimer(_ duration: Duration) async throws {
+        try await Task.sleep(for: duration)
     }
 
     // MARK: Public API
