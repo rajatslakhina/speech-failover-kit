@@ -83,6 +83,8 @@ MUTANTS = [
      "engine start uses the feed timeout"),
     ("TranscriptionSession.swift", "                guard epoch == myEpoch else { continue } // replaced or cancelled meanwhile\n", "",
      "a late result from a cancelled call is applied"),
+    ("TranscriptionSession.swift", "            finishTask?.cancel() // a finish() already waiting on the engine is interrupted too\n", "",
+     "cancel() cannot interrupt a finish() waiting on the engine"),
     ("TranscriptLedger.swift", "            volatile.removeAll { $0.range.lowerBound < watermark }\n            return clamped", "            return clamped",
      "accepted words leave stale volatile words behind"),
     ("TranscriptionSession.swift", "        if case .failed = state {\n            ledger.declareGap(upTo: buffer.end)\n", "        if case .failed = state {\n",

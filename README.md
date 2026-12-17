@@ -127,13 +127,13 @@ Not part of the package and not compiled here; a sketch of where each piece of a
 CI (`.github/workflows/ci.yml`, GitHub's `macos-26` runners, Xcode 26.6 / Swift 6.3.3) runs on pushes to `main` and on pull requests:
 
 - `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on macOS.
-- A **mutation check** (`scripts/mutation-test.py`): 40 deliberate bugs in the core (no de-duplication, no replay, pre-roll ignored, seam words dropped silently or appended twice, evicted audio skipped silently, no timeouts, start and feed timeouts swapped, late answers applied after cancel, unbounded buffer, budget not enforced, auditor blind to duplicates, …). Each must make the test suite fail, or the job fails. The script refuses to run on uncommitted sources, so its output names the commit it tested.
+- A **mutation check** (`scripts/mutation-test.py`): 41 deliberate bugs in the core (no de-duplication, no replay, pre-roll ignored, seam words dropped silently or appended twice, evicted audio skipped silently, no timeouts, start and feed timeouts swapped, late answers applied after cancel, unbounded buffer, budget not enforced, auditor blind to duplicates, …). Each must make the test suite fail, or the job fails. The script refuses to run on uncommitted sources, so its output names the commit it tested.
 - `xcodebuild build` of both modules for the iOS Simulator, warnings as errors.
 
-What the 58 XCTest tests cover:
+What the 59 XCTest tests cover:
 
 - **A property test over 500 seeded random sessions:** random sentences; engine chains that crash on feed, fail to start, fail on finish or stay healthy, each placing word boundaries up to 100 frames away from the others; random finalization lags, replay windows, pre-rolls and chunk sizes. Every run must settle all audio, pass the auditor, contain no invented or misplaced word, contain no word twice, and contain every word that does not touch a declared gap. It also asserts the generator reached failover, de-duplication, seam acceptance, eviction loss, budget stops, "no engine left" and recovered sessions many times, so it cannot pass by never exercising them.
-- **Dedicated tests with controlled timing:** hangs and timeouts on each call (and that start and feed use their own timeouts), cancellation during a hung call, a late answer after cancel, `finish()` racing `start()`, a producer outrunning a stuck engine, re-read device conditions, boundary disagreement and merged words at the seam.
+- **Dedicated tests with controlled timing:** hangs and timeouts on each call (and that start and feed use their own timeouts), cancellation during a hung call and during a hung finish, a late answer after cancel, `finish()` racing `start()`, a producer outrunning a stuck engine, re-read device conditions, boundary disagreement and merged words at the seam.
 - **A check on the checker:** a naive merge of a real crash is fed to the auditor and must be flagged, so the de-duplication tests are not passing against a checker that sees nothing.
 
 Run it locally:

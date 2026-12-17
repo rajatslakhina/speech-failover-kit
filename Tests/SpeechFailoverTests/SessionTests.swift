@@ -517,4 +517,20 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(snapshot.state, .finished("heavy"))
         XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
     }
+
+    /// finish() is waiting on an engine whose finish hangs and whose timer never fires; cancel()
+    /// must interrupt it rather than wait forever.
+    func testCancelInterruptsAFinishThatIsWaitingOnTheEngine() async throws {
+        let signal = Signal()
+        let session = try makeSession([ProbeEngine(id: "primary", probe: Probe(), hang: .finish, signal: signal)])
+        await session.start()
+        try await feed(session, to: 3000)
+        let finisher = Task { await session.finish() }
+        try await waitUntil { await signal.isSet }
+        let cancelled = await session.cancel()
+        let finished = await finisher.value
+        XCTAssertEqual(cancelled.state, .failed(.cancelled))
+        XCTAssertEqual(finished, cancelled)
+        XCTAssertEqual(cancelled.gaps.last?.upperBound, 3000)
+    }
 }
