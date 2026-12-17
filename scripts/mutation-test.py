@@ -25,7 +25,7 @@ MUTANTS = [
      "a word reaching past the heard audio is accepted"),
     ("TranscriptLedger.swift", "if let last = gaps.last, last.upperBound == watermark {", "if let last = gaps.last, false {",
      "adjacent gaps are not merged"),
-    ("TranscriptLedger.swift", "volatile.removeAll { $0.range.lowerBound < watermark }", "",
+    ("TranscriptLedger.swift", "        watermark = position\n        volatile.removeAll { $0.range.lowerBound < watermark }\n", "        watermark = position\n",
      "volatile words behind the watermark linger"),
     ("TranscriptionSession.swift", "let target = max(oldest, ledger.watermark - policy.replayPrerollFrames)",
      "let target = buffer.end", "failover skips replay of unfinalized audio"),
