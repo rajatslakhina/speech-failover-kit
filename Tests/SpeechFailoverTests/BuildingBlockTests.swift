@@ -114,6 +114,13 @@ final class TranscriptLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.volatile.map(\.text), ["b"])
     }
 
+    func testDeclaringAGapDropsTheVolatileWordsItCovers() {
+        var ledger = TranscriptLedger()
+        ledger.apply(.volatile([word(0..<100, "a"), word(300..<400, "b")]), from: "x", heardThrough: 400)
+        ledger.declareGap(upTo: 200)
+        XCTAssertEqual(ledger.volatile.map(\.text), ["b"])
+    }
+
     func testThroughPastHeardAudioIsClamped() {
         var ledger = TranscriptLedger()
         let clamped = ledger.apply(.finalized([], through: 10_000), from: "x", heardThrough: 400)
