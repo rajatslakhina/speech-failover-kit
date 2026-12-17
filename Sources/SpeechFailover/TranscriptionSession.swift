@@ -143,6 +143,9 @@ public actor TranscriptionSession {
 
     public var snapshot: SessionSnapshot { makeSnapshot() }
 
+    /// `finish()` or `cancel()` has been called (tests use it to wait for a racing finish).
+    var isClosed: Bool { closed }
+
     // MARK: Feeding
 
     private var isTerminal: Bool {
@@ -244,6 +247,8 @@ public actor TranscriptionSession {
     private func activate(after initialFailure: (engine: EngineID, cause: FailureCause)?) async {
         var failure = initialFailure
         while true {
+            // cancel() may have run before this task did: start nothing and overwrite nothing.
+            guard !isTerminal else { return }
             if let failure {
                 let count = Saturating.increment(failureCounts[failure.engine, default: 0])
                 failureCounts[failure.engine] = count

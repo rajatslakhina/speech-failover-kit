@@ -107,6 +107,12 @@ MUTANTS = [
      "            return token.range.lowerBound < watermark ? nil : token\n", "the replacement's first guess at the seam is hidden"),
     ("TranscriptionSession.swift", "            finishTask?.cancel() // a finish() already waiting on the engine is interrupted too\n", "",
      "cancel() cannot interrupt a finish() waiting on the engine"),
+    ("TranscriptionSession.swift", "                guard epoch == myEpoch, !isTerminal else { return }\n                if let failure {",
+     "                if let failure {", "a start abandoned by cancel() is recorded as a failure"),
+    ("TranscriptionSession.swift", "if gapEnd > heardThrough, heardThrough < buffer.evictedThrough, ledger.watermark < gapEnd {",
+     "if gapEnd > heardThrough, ledger.watermark < gapEnd {", "a source discontinuity is declared an overrun"),
+    ("SessionTypes.swift", "guard callTimeout > .zero, callTimeout <= .seconds(86_400) else {",
+     "guard callTimeout > .zero else {", "an unbounded callTimeout is accepted"),
     ("TranscriptLedger.swift", "            trimVolatile()\n            return clamped", "            return clamped",
      "accepted words leave stale volatile words behind"),
     ("TranscriptionSession.swift", "        if case .failed = state {\n            ledger.declareGap(upTo: buffer.end)\n", "        if case .failed = state {\n",
@@ -125,8 +131,16 @@ MUTANTS = [
 ]
 
 
+BUILD_TIMEOUT = 900
+
+
 def builds(root: str) -> bool:
-    result = subprocess.run(["swift", "build", "--build-tests"], cwd=root, capture_output=True, text=True)
+    try:
+        result = subprocess.run(["swift", "build", "--build-tests"], cwd=root, capture_output=True, text=True,
+                                timeout=BUILD_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        print(f"     build exceeded {BUILD_TIMEOUT} s")
+        return False
     return result.returncode == 0
 
 
@@ -173,14 +187,15 @@ def footprint(pid: int) -> int:
         if _libproc.proc_pid_rusage(pid, 0, ctypes.byref(info)) == 0:
             return info[9]  # rusage_info_v0.ri_phys_footprint (after the 16-byte uuid and 7 fields)
         return 0
+    total = 0
     try:
         with open(f"/proc/{pid}/status") as handle:
             for line in handle:
                 if line.startswith(("VmRSS:", "VmSwap:")):
-                    return int(line.split()[1]) * 1024
+                    total += int(line.split()[1]) * 1024
     except OSError:
         pass
-    return 0
+    return total
 
 
 def kill_run(root: str, pid=None) -> None:
@@ -234,10 +249,10 @@ def pid_alive(pid: int) -> bool:
         return True
 
 
-def run_tests(root: str) -> bool:
-    """True if the suite passes. A suite that hangs past the timeout, or grows past the memory
-    limit, counts as failing: some mutants make a test wait forever on an engine call that never
-    returns, and one lets the replay buffer grow without bound."""
+def run_tests(root: str) -> str:
+    """"passed", "failed", "timeout" or "memory". A suite that hangs past the timeout, or grows past
+    the memory limit, counts as failing: some mutants make a test wait forever on an engine call
+    that never returns, and one lets the replay buffer grow without bound."""
     process = subprocess.Popen(["swift", "test", "--skip-build"], cwd=root, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, start_new_session=True)
     deadline = time.monotonic() + TEST_TIMEOUT
@@ -246,17 +261,18 @@ def run_tests(root: str) -> bool:
             try:
                 code = process.wait(timeout=0.5)
                 kill_run(root)  # a passing swift-test can still leave an xctest behind
-                return code == 0
+                return "passed" if code == 0 else "failed"
             except subprocess.TimeoutExpired:
                 pass
             used = sum(footprint(p) for p in run_processes(root, process.pid))
             if used > MEM_LIMIT_BYTES:
                 print(f"     test run stopped at {used / 1024 ** 3:.1f} GB (limit {MEM_LIMIT_BYTES / 1024 ** 3:.1f} GB)")
-                return False
+                return "memory"
             if time.monotonic() > deadline:
-                return False
+                return "timeout"
     finally:
-        kill_run(root, process.pid)
+        # Only signal by pid while swift-test is still ours: once reaped, its pid may be reused.
+        kill_run(root, process.pid if process.returncode is None else None)
         process.wait()
 
 
@@ -291,8 +307,12 @@ def main() -> int:
 
 def mutate(here: str, root: str, survivors: list) -> int:
     shutil.copytree(here, root, ignore=shutil.ignore_patterns(".build", ".git", ".swiftpm"))
-    if not (builds(root) and run_tests(root)):
-        print("baseline tests fail; fix them before mutating")
+    if not builds(root):
+        print("baseline does not build; fix it before mutating")
+        return 2
+    baseline = run_tests(root)
+    if baseline != "passed":
+        print(f"baseline tests did not pass ({baseline}); fix them before mutating")
         return 2
     for index, (name, original, replacement, meaning) in enumerate(MUTANTS, start=1):
         path = os.path.join(root, SRC, name)
@@ -311,10 +331,12 @@ def mutate(here: str, root: str, survivors: list) -> int:
             print(f"[{index:02d}] SETUP ERROR: mutant does not compile: {meaning}")
             survivors.append(meaning)
             continue
-        killed = not run_tests(root)
+        outcome = run_tests(root)
+        killed = outcome != "passed"
         with open(path, "w") as handle:
             handle.write(source)
-        print(f"[{index:02d}] {'killed  ' if killed else 'SURVIVED'} {meaning}")
+        reason = "" if outcome in ("passed", "failed") else f" ({outcome})"
+        print(f"[{index:02d}] {'killed  ' if killed else 'SURVIVED'} {meaning}{reason}")
         if not killed:
             survivors.append(meaning)
     print(f"\n{len(MUTANTS) - len(survivors)} of {len(MUTANTS)} mutants killed")

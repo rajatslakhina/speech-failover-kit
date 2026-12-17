@@ -41,8 +41,13 @@ public struct FailoverPolicy: Sendable, Equatable {
     func validate() throws {
         guard maxFailovers >= 0 else { throw SpeechFailoverError.invalidConfiguration("maxFailovers must be >= 0") }
         guard failuresPerEngine >= 1 else { throw SpeechFailoverError.invalidConfiguration("failuresPerEngine must be >= 1") }
-        guard callTimeout > .zero else { throw SpeechFailoverError.invalidConfiguration("callTimeout must be > 0") }
-        guard startTimeout > .zero else { throw SpeechFailoverError.invalidConfiguration("startTimeout must be > 0") }
+        // The upper bound keeps the default timer's clock arithmetic far from overflow.
+        guard callTimeout > .zero, callTimeout <= .seconds(86_400) else {
+            throw SpeechFailoverError.invalidConfiguration("callTimeout must be > 0 and at most one day")
+        }
+        guard startTimeout > .zero, startTimeout <= .seconds(86_400) else {
+            throw SpeechFailoverError.invalidConfiguration("startTimeout must be > 0 and at most one day")
+        }
         guard replayBufferFrames > 0 else { throw SpeechFailoverError.invalidConfiguration("replayBufferFrames must be > 0") }
         guard replayPrerollFrames >= 0 else { throw SpeechFailoverError.invalidConfiguration("replayPrerollFrames must be >= 0") }
         guard seamToleranceFrames >= 0 else { throw SpeechFailoverError.invalidConfiguration("seamToleranceFrames must be >= 0") }

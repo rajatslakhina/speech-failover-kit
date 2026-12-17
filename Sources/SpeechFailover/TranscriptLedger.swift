@@ -29,7 +29,8 @@
 ///    past the watermark declared lost too.
 ///
 /// So every drop either repeats audio already in the transcript, or sits in audio declared lost,
-/// apart from a tail no longer than `seamToleranceFrames`.
+/// apart from a tail no longer than `seamToleranceFrames` (and words rejected as malformed,
+/// counted in `droppedMalformed`).
 public struct TranscriptLedger: Sendable, Equatable {
     public private(set) var finalized: [TranscriptToken] = []
     public private(set) var volatile: [TranscriptToken] = []

@@ -294,8 +294,10 @@ final class TranscriptionSessionTests: XCTestCase {
         let cases: [(FailoverPolicy, String)] = [
             (FailoverPolicy(maxFailovers: -1), "maxFailovers must be >= 0"),
             (FailoverPolicy(failuresPerEngine: 0), "failuresPerEngine must be >= 1"),
-            (FailoverPolicy(callTimeout: .zero), "callTimeout must be > 0"),
-            (FailoverPolicy(startTimeout: .zero), "startTimeout must be > 0"),
+            (FailoverPolicy(callTimeout: .zero), "callTimeout must be > 0 and at most one day"),
+            (FailoverPolicy(callTimeout: .seconds(86_401)), "callTimeout must be > 0 and at most one day"),
+            (FailoverPolicy(startTimeout: .zero), "startTimeout must be > 0 and at most one day"),
+            (FailoverPolicy(startTimeout: .seconds(Int64.max)), "startTimeout must be > 0 and at most one day"),
             (FailoverPolicy(replayBufferFrames: 0), "replayBufferFrames must be > 0"),
             (FailoverPolicy(replayPrerollFrames: -1), "replayPrerollFrames must be >= 0"),
             (FailoverPolicy(seamToleranceFrames: -1), "seamToleranceFrames must be >= 0"),
@@ -316,7 +318,7 @@ final class TranscriptionSessionTests: XCTestCase {
         let starter = Task { await session.start() }
         try await waitUntil { await gate.isWaiting }
         let finisher = Task { await session.finish() }
-        try await Task.sleep(for: .milliseconds(50)) // let finish() reach its wait
+        try await waitUntil { await session.isClosed } // finish() has started and is waiting on start
         await gate.open()
         await starter.value
         let final = await finisher.value
@@ -469,15 +471,22 @@ final class TranscriptionSessionTests: XCTestCase {
         let session = try makeSession(
             [LateAnswerEngine(id: "stuck", gate: gate, signal: signal), engine("fallback")],
             sleep: { _ in try await signal.wait() })
-        let snapshot = try await run(session)
+        await session.start()
+        try await feed(session, to: 6000) // the stuck call is abandoned; the fallback takes over
+        let beforeLateAnswer = await session.snapshot
+        XCTAssertEqual(beforeLateAnswer.state, .running("fallback"))
+        // Let the abandoned call answer while the session is still live and the fallback still
+        // being fed: the answer (a word over 0..<500) must not reach the ledger.
+        await gate.open()
+        try await waitUntil { await gate.hasReturned }
+        try await Task.sleep(for: .milliseconds(50))
+        let afterLateAnswer = await session.snapshot
+        XCTAssertEqual(afterLateAnswer, beforeLateAnswer, "the late answer changed nothing, not even a counter")
+        try await feed(session, from: 6000, to: sentenceEnd)
+        let snapshot = await session.finish()
         XCTAssertEqual(snapshot.state, .finished("fallback"))
         XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
         XCTAssertEqual(snapshot.failovers.first?.cause.timedOut, true)
-        await gate.open() // let the abandoned call finally return its answer
-        try await waitUntil { await gate.hasReturned }
-        try await Task.sleep(for: .milliseconds(50))
-        let later = await session.snapshot
-        XCTAssertEqual(later, snapshot, "the abandoned call's late answer changed nothing")
     }
 
     /// The fallback hears "buffer keeps" as one word. It overlaps "buffer", already transcribed,
@@ -529,7 +538,7 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(snapshot.state, .failed(.cancelled))
         XCTAssertEqual(snapshot.finalized, [])
         XCTAssertEqual(snapshot.gaps, [0..<500])
-        XCTAssertEqual(later, snapshot, "the late answer changed nothing, not even a counter")
+        XCTAssertEqual(later, snapshot)
     }
 
     /// Conditions are read at every routing decision: the heavy engine is skipped while the phone
@@ -585,5 +594,61 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(snapshot.failovers.first?.cause.call, .start)
         await gate.open()
         try await waitUntil { await probe.cancelCalls == 1 }
+    }
+
+    /// Cancelled while the first engine is still starting (and ignoring cancellation): no
+    /// replacement is started, no failure is recorded, and the stream it hands back late is
+    /// cancelled.
+    func testCancelWhileTheFirstEngineIsStartingStartsNothingElse() async throws {
+        let gate = Gate()
+        let probe = Probe()
+        let fallbackProbe = Probe()
+        let session = try makeSession([
+            ProbeEngine(id: "primary", probe: probe, startGate: gate, startIgnoresCancellation: true),
+            ProbeEngine(id: "fallback", probe: fallbackProbe),
+        ])
+        let starter = Task { await session.start() }
+        try await waitUntil { await gate.isWaiting }
+        let snapshot = await session.cancel()
+        await starter.value
+        await gate.open()
+        try await waitUntil { await probe.cancelCalls == 1 }
+        XCTAssertEqual(snapshot.state, .failed(.cancelled))
+        XCTAssertEqual(snapshot.failovers, [])
+        let fallbackStarts = await fallbackProbe.makeCalls
+        XCTAssertEqual(fallbackStarts, 0)
+    }
+
+    /// Cancelled while a replacement is starting: the replacement's start is abandoned and no
+    /// further engine is tried.
+    func testCancelWhileAReplacementIsStartingTriesNoFurtherEngine() async throws {
+        let gate = Gate()
+        let thirdProbe = Probe()
+        let session = try makeSession([
+            engine("primary", faults: [.throwsOnFeed(atFrame: 3000)]),
+            ProbeEngine(id: "fallback", probe: Probe(), startGate: gate),
+            ProbeEngine(id: "third", probe: thirdProbe),
+        ])
+        await session.start()
+        let producer = Task { try await feed(session, to: 6000) }
+        try await waitUntil { await gate.isWaiting }
+        let snapshot = await session.cancel()
+        _ = try? await producer.value
+        XCTAssertEqual(snapshot.state, .failed(.cancelled))
+        let thirdStarts = await thirdProbe.makeCalls
+        XCTAssertEqual(thirdStarts, 0, "no engine is tried after cancel")
+        XCTAssertEqual(snapshot.failovers.count, 0, "the primary's failure was never resolved, so it has no record")
+    }
+
+    /// A source that skips audio is not an overrun: nothing was evicted unheard.
+    func testSourceDiscontinuityIsNotAnOverrun() async throws {
+        let session = try makeSession([engine("primary")])
+        await session.start()
+        try await feed(session, to: 3000)
+        try await feed(session, from: 4000, to: sentenceEnd)
+        let snapshot = await session.finish()
+        XCTAssertEqual(snapshot.sourceDiscontinuities, 1)
+        XCTAssertEqual(snapshot.overruns, 0)
+        XCTAssertEqual(snapshot.gaps, [])
     }
 }

@@ -193,13 +193,13 @@ private struct StatusHeader: View {
             HStack(spacing: 0) {
                 metric("\(snapshot.finalized.count)", snapshot.finalized.count == 1 ? "word" : "words")
                 metric("\(snapshot.engineSwitches)", snapshot.engineSwitches == 1 ? "engine switch" : "engine switches")
-                metric("\(snapshot.droppedDuplicates)", snapshot.droppedDuplicates == 1 ? "re-heard word dropped" : "re-heard words dropped")
+                metric("\(reheardDropped)", reheardDropped == 1 ? "re-heard word dropped" : "re-heard words dropped")
                 metric(seconds(snapshot.lostFrames), "s declared lost")
             }
             if snapshot.acceptedAcrossSeam > 0 {
                 Label(snapshot.acceptedAcrossSeam == 1
-                      ? "1 word started just behind the watermark and was kept across the seam"
-                      : "\(snapshot.acceptedAcrossSeam) words started just behind the watermark and were kept across the seam",
+                      ? "1 word started behind the watermark but overlapped the previous word by no more than the seam allowance, so it was kept with its start clamped"
+                      : "\(snapshot.acceptedAcrossSeam) words started behind the watermark but overlapped the previous word by no more than the seam allowance, so they were kept with their starts clamped",
                       systemImage: "arrow.left.and.right")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -213,6 +213,12 @@ private struct StatusHeader: View {
                     .foregroundStyle(.orange)
             }
         }
+    }
+
+    /// Words a replacement recognised again: exact repeats, and repeats that ran on past the
+    /// watermark (whose extra audio is declared lost).
+    private var reheardDropped: Int {
+        snapshot.droppedDuplicates > Int.max - snapshot.droppedStraddling ? .max : snapshot.droppedDuplicates + snapshot.droppedStraddling
     }
 
     /// Green when nothing was lost; amber when the books close only because loss was declared.

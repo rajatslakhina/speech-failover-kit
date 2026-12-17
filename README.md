@@ -54,9 +54,12 @@ This package makes the seam a contract you can test.
 
 1. It starts at or after the watermark: **accepted**.
 2. It lies wholly behind the watermark: audio already settled, heard again in the replay. **Dropped** (`droppedDuplicates`), or `droppedInsideGaps` if it touches audio already declared lost.
-3. It **crosses** the watermark. Its overlap with the last transcribed word decides what it is. Up to `min(seamToleranceFrames, half that word's length)` (default tolerance 50 ms): a new word whose start this engine simply places a little earlier. **Accepted**, its start clamped to the end of that word so no audio is covered twice (`acceptedAcrossSeam`). The half-length cap means a re-heard word cannot pass as new, however short, provided the engines place its boundaries less than half its length apart (guaranteed if you size the tolerance as below). Overlap beyond that: the same word heard again, perhaps with a later end or merged with what follows. **Dropped.** If its part past the watermark is no longer than the tolerance, it is a plain repeat (`droppedDuplicates`); otherwise that audio is **declared lost** (`droppedStraddling`), so whatever else the word contained is never silently missing.
+3. It **crosses** the watermark. Its overlap with the last transcribed word decides what it is; the allowance is `min(seamToleranceFrames, half that word's length)` (default tolerance 50 ms).
+   - **Overlap within the allowance: a new word** whose start this engine places a little earlier. Accepted, its start clamped to the end of that word so no audio is covered twice (`acceptedAcrossSeam`). The half-length cap keeps a re-heard word from passing as new, however short (given sensible sizing, see the trade-offs).
+   - **More overlap, short tail: a repeat.** The same word heard again with a slightly later end; if its part past the watermark is no longer than the tolerance, it is simply dropped (`droppedDuplicates`).
+   - **More overlap, longer tail: a repeat that ran on.** The same word heard again, perhaps merged with what follows. Dropped, and the audio from the watermark to its end is **declared lost** (`droppedStraddling`), so whatever else it contained is never silently missing.
 
-Every dropped word therefore either repeats audio already in the transcript or lies in audio declared lost, apart from a tail no longer than the tolerance (shorter than any word, if you size it as below).
+Every dropped word therefore either repeats audio already in the transcript or lies in audio declared lost, apart from a tail no longer than the tolerance (shorter than any word, if you size it as below) and words rejected as malformed (`droppedMalformed`).
 
 **A worked failover** (the demo's Crash scenario, 16 kHz, 0.1 s chunks): the large model has heard 3.0 s and, with its 1.2 s finalization lag, has promised everything before 1.65 s. The chunk 3.0–3.1 s crashes it. The router picks the system recogniser; the session rewinds to 1.65 s − 0.5 s pre-roll and replays whole chunks from 1.10 s. The system recogniser re-recognises "going" (1.20–1.55 s), which lies behind the watermark and is dropped; everything from "while" (1.65 s) on is new. Result: 17 words, 1 engine switch, 1 re-heard word dropped, 0.00 s lost.
 
@@ -117,6 +120,7 @@ Not part of the package and not compiled here; a sketch of where each piece of a
 - **No real engine adapters ship here.** The demo and tests use `ScriptedEngine`. A `SpeechAnalyzer` adapter (sketched above) or an open-model runtime adapter is the next thing to build.
 - **The seam rule decides "repeat or new word" by overlap with the last transcribed word.** A new word overlapping it by more than `seamToleranceFrames`, or a replacement that merges a transcribed word with the next one, ends in a declared loss rather than a kept word.
 - **An abandoned call is not killed.** A call that misses its deadline is cancelled and abandoned, but if the engine ignores cancellation it keeps running, and holding whatever it holds, until it returns. The session never waits for it and discards anything it returns. Adapters must therefore tolerate `cancel()` arriving while a `feed` or `finish` is still in flight, and (with `failuresPerEngine` above 1) being asked for a new stream while the abandoned one is still stuck.
+- **A crossing word that overlaps no transcribed word is kept however far behind the watermark it starts.** The allowance bounds overlap with the previous word, not distance behind the watermark, so such a word may cover audio the previous engine had promised was silence.
 - **A short tail after a repeated seam word is not declared lost.** Up to `seamToleranceFrames` of audio after a repeated word at the seam is treated as part of the repeat. Sized as above, that is shorter than any word.
 - **A replacement's model load blocks an awaiting producer** for up to `startTimeout` (15 s by default). Audio piles up upstream meanwhile (an `AsyncStream` buffers without limit by default) or is dropped where the session cannot see it. Adapters should stamp chunks with their capture positions, so a dropped stretch arrives as a discontinuity.
 - **Discontinuities are treated as audio.** A source that skips frames produces a jump; if that stretch ends up unsettled, it is counted in the lost seconds although nothing was ever captured there (`sourceDiscontinuities` counts the jumps).
@@ -127,23 +131,23 @@ Not part of the package and not compiled here; a sketch of where each piece of a
 
 ## Verification
 
-CI (`.github/workflows/ci.yml`, GitHub's `macos-26` runners, Xcode 26.6 / Swift 6.3.3) runs on pushes to `main` and on pull requests:
+CI (`.github/workflows/ci.yml`) runs on pushes to `main` and on pull requests, on GitHub's `macos-26` runners with the runner's default Xcode (26.6 with Swift 6.3.3 in the runs so far), one job after another:
 
 - `swift build -Xswiftc -warnings-as-errors` and `swift test -Xswiftc -warnings-as-errors` on macOS.
-- A **mutation check** (`scripts/mutation-test.py`): 47 deliberate bugs in the core (no de-duplication, no replay, pre-roll ignored, seam words dropped silently or written twice, no or a wrong half-length cap, off-by-ones at the tolerance and tail boundaries, a late-started stream never cancelled, evicted audio skipped silently, no timeouts, start using the feed timeout, cancel() unable to interrupt a finish, unbounded buffer, budget not enforced, auditor blind to duplicates, …). Each must make the test suite fail, or the job fails. The script refuses to run on uncommitted sources, so its output names the commit it tested.
+- A **mutation check** (`scripts/mutation-test.py`): 50 deliberate bugs in the core (no de-duplication, no replay, pre-roll ignored, seam words dropped silently or written twice, no or a wrong half-length cap, off-by-ones at the tolerance and tail boundaries, a late-started stream never cancelled, a cancelled start recorded as a failure, a source discontinuity treated as an overrun, evicted audio skipped silently, no timeouts, start using the feed timeout, cancel() unable to interrupt a finish, unbounded buffer, budget not enforced, auditor blind to duplicates, …). Each must make the test suite fail, or the job fails. The script refuses to run on uncommitted sources, so its output names the commit it tested.
 - `xcodebuild build` of both modules for the iOS Simulator, warnings as errors.
 
-What the 67 XCTest tests cover:
+What the 70 XCTest tests cover:
 
 - **A property test over 500 seeded random sessions:** random sentences; engine chains that crash on feed, fail to start, fail on finish or stay healthy, where about half the engines place every word boundary up to ±100 frames from the sentence's (so two engines can differ by up to 200); random finalization lags, replay windows, pre-rolls and chunk sizes. Every run must settle all audio, pass the auditor, contain no invented or misplaced word, contain no word twice, and contain every word that does not touch a declared gap. It also asserts the generator reached failover, de-duplication, seam acceptance, eviction loss, budget stops, "no engine left" and recovered sessions many times, so it cannot pass by never exercising them. (Its words are at least 600 frames long and its tolerance is 250, so it cannot itself produce a seam drop or a short re-heard word; dedicated tests cover those.)
-- **Dedicated tests with controlled timing:** hangs and timeouts on each call (and that start and feed use their own timeouts), an engine that ignores cancellation being abandoned (and its late answer changing nothing), a stream that finishes starting after its deadline being cancelled, cancellation during a hung call and during a hung finish, a stuck call's late answer changing nothing, `finish()` racing `start()`, a producer outrunning a stuck engine, re-read device conditions, and the seam: boundary disagreement, overlap at and one frame past the tolerance, the half-length cap at exactly half, the repeat-tail boundary, a short re-heard word, merged words.
+- **Dedicated tests with controlled timing:** hangs and timeouts on each call (and that start and feed use their own timeouts), an engine that ignores cancellation being abandoned (and its late answer changing nothing), a stream that finishes starting after its deadline being cancelled, cancellation during a hung call, during a hung finish and while an engine is starting, a stuck call's late answer changing nothing, `finish()` racing `start()`, a producer outrunning a stuck engine, a source that skips audio, re-read device conditions, and the seam: boundary disagreement, overlap at and one frame past the tolerance, the half-length cap at exactly half, the repeat-tail boundary, a short re-heard word, merged words.
 - **A check on the checker:** a naive merge of a real crash is fed to the auditor and must be flagged, so the de-duplication tests are not passing against a checker that sees nothing.
 
 Run it locally:
 
 ```sh
 swift test
-python3 scripts/mutation-test.py   # builds and tests every mutant; several minutes
+python3 scripts/mutation-test.py   # builds and tests all 50 mutants; on a GitHub macos-26 runner 40 mutants took about 12 minutes
 ```
 
 <sub>Toolchain note: the default deadline timer is built in the initializer from a static method. Written as a closure literal in an initializer default argument, it aborted at runtime under Swift 6.3.3 (Xcode 26.6) with "freed pointer was not the last allocation" (backtrace in [this diagnostic run](https://github.com/rajatslakhina/speech-failover-kit/actions/runs/50037186194)); Swift 6.4.4 and Linux Swift 6.2 did not reproduce it. One hang test deliberately uses the real timer, so CI keeps exercising that path.</sub>
@@ -151,7 +155,7 @@ python3 scripts/mutation-test.py   # builds and tests every mutant; several minu
 ## Use it
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/speech-failover-kit.git", from: "1.1.3")
+.package(url: "https://github.com/rajatslakhina/speech-failover-kit.git", from: "1.1.4")
 ```
 
 Products: `SpeechFailover` (core, no UI) and `SpeechFailoverUI` (SwiftUI views).
