@@ -53,8 +53,8 @@ public actor TranscriptionSession {
     ///   - conditions: read each time an engine is chosen, so routing sees the device as it is
     ///     at that moment (memory freed, phone cooled down).
     ///   - sleep: the timer behind the deadlines; `nil` means `Task.sleep(for:)`. Injectable so
-    ///     tests decide when it fires. It must throw promptly when its task is cancelled: every
-    ///     engine call waits for its timer to wind down.
+    ///     tests decide when it fires. It should throw when its task is cancelled; one that does
+    ///     not only keeps a finished timer task alive until it returns.
     public init(
         engines: [any TranscriptionEngine],
         locale: String,
@@ -126,10 +126,9 @@ public actor TranscriptionSession {
     }
 
     /// Stops recognition now: nothing more is recognised and everything not yet finalized is
-    /// declared lost. An engine call in flight is cancelled (task cancellation) and its result, if
-    /// it still arrives, is discarded; the stream's `cancel()` is called. Returns the final
-    /// snapshot once the in-flight call has returned, so an engine that ignores cancellation
-    /// delays it.
+    /// declared lost. An engine call in flight is cancelled and abandoned (its result, if it ever
+    /// arrives, is discarded) and the stream's `cancel()` is called, so this returns promptly even
+    /// if the engine ignores cancellation.
     public func cancel() async -> SessionSnapshot {
         if !isTerminal {
             closed = true
@@ -175,7 +174,10 @@ public actor TranscriptionSession {
             let myEpoch = epoch
             do {
                 let events = try await withDeadline(policy.callTimeout) { try await stream.feed(next) }
-                guard epoch == myEpoch else { continue } // replaced or cancelled meanwhile
+                // Defensive: an abandoned call's answer is normally discarded by the deadline race;
+                // this catches one that settles in the instant between an epoch change and the
+                // cancellation reaching the race.
+                guard epoch == myEpoch else { continue }
                 heardThrough = max(heardThrough, next.end)
                 apply(events, from: id)
             } catch {
@@ -315,36 +317,37 @@ public actor TranscriptionSession {
     }
 
     /// Runs `operation`, or throws `SpeechFailoverError.timedOut` if `timeout` passes first.
-    /// When the timer wins, the operation is cancelled; an engine that ignores cancellation keeps
-    /// this call waiting until it returns. A value that still arrives after the timer fired is
-    /// used: the deadline exists to unstick the session, not to discard work. An error counts as a
-    /// timeout only if the timer fired and the operation then ended in `CancellationError`.
-    /// Cancelling the calling task cancels both.
+    ///
+    /// Whichever finishes first wins, and the session moves on at once. When the timer wins, the
+    /// operation is cancelled **and abandoned**: an engine stuck in a native call that ignores
+    /// cancellation keeps running in the background, but it no longer holds up the session, and
+    /// anything it returns later is discarded. Cancelling the calling task (session `cancel()`)
+    /// resolves the call immediately with `CancellationError` in the same way.
     private func withDeadline<T: Sendable>(_ timeout: Duration, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
         let sleep = self.sleep
-        let work = Task { try await operation() }
-        let timer = Task { () -> Bool in
+        let race = DeadlineRace<T>()
+        let work = Task {
+            do {
+                await race.settle(.success(try await operation()))
+            } catch {
+                await race.settle(.failure(error))
+            }
+        }
+        let timer = Task {
             do {
                 try await sleep(timeout)
             } catch {
-                return false // cancelled because the work finished first
+                return // cancelled: the work finished first
             }
-            work.cancel()
-            return true
+            if await race.settle(.failure(SpeechFailoverError.timedOut)) { work.cancel() }
         }
-        let result = await withTaskCancellationHandler {
-            await work.result
+        defer { timer.cancel() }
+        return try await withTaskCancellationHandler {
+            try await race.value()
         } onCancel: {
             work.cancel()
             timer.cancel()
-        }
-        timer.cancel()
-        switch result {
-        case .success(let value):
-            return value
-        case .failure(let error):
-            if error is CancellationError, await timer.value { throw SpeechFailoverError.timedOut }
-            throw error
+            Task { await race.settle(.failure(CancellationError())) }
         }
     }
 
@@ -367,5 +370,27 @@ public actor TranscriptionSession {
             clampedFinalizations: clampedFinalizations,
             overruns: overruns,
             sourceDiscontinuities: buffer.discontinuities)
+    }
+}
+
+/// A one-shot result shared by the work and the timer of one deadline: the first `settle` wins,
+/// later ones are ignored, and `value()` returns the winner whether it arrives before or after.
+private actor DeadlineRace<T: Sendable> {
+    private var result: Result<T, any Error>?
+    private var waiter: CheckedContinuation<T, any Error>?
+
+    /// Returns `true` if this call decided the outcome.
+    @discardableResult
+    func settle(_ outcome: Result<T, any Error>) -> Bool {
+        guard result == nil else { return false }
+        result = outcome
+        waiter?.resume(with: outcome)
+        waiter = nil
+        return true
+    }
+
+    func value() async throws -> T {
+        if let result { return try result.get() }
+        return try await withCheckedThrowingContinuation { waiter = $0 }
     }
 }

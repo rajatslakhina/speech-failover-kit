@@ -429,8 +429,8 @@ final class TranscriptionSessionTests: XCTestCase {
 
     /// Real engines disagree on word boundaries. Here the fallback places every word 20 frames
     /// earlier than the primary, so the first word it finalizes ("keeps") starts just behind the
-    /// primary's last promise. It must be kept, not dropped.
-    func testReplacementWithSlightlyDifferentWordBoundariesLosesNoWordAtTheSeam() async throws {
+    /// primary's last promise (in the silence after "buffer"). It must be kept, not dropped.
+    func testReplacementStartingAWordBehindTheWatermarkInSilenceKeepsIt() async throws {
         let shifted = script(sentence).map { RecognizedWord(range: ($0.range.lowerBound - 20)..<($0.range.upperBound - 20), text: $0.text) }
         let session = try makeSession([
             engine("primary", lag: 500, faults: [.throwsOnFeed(atFrame: 6000)]),
@@ -441,6 +441,40 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(snapshot.acceptedAcrossSeam, 1)
         XCTAssertEqual(snapshot.gaps, [])
         XCTAssertEqual(TranscriptAuditor.audit(snapshot), [])
+    }
+
+    /// The fallback starts "keeps" 50 frames inside "buffer" (overlap within the tolerance): a
+    /// new word, kept with its start clamped to the end of "buffer".
+    func testReplacementOverlappingTheLastWordWithinToleranceKeepsTheWordClamped() async throws {
+        var early = script(sentence)
+        early[3] = RecognizedWord(range: 4200..<5750, text: "keeps")
+        // A 1000-frame pre-roll makes the fallback re-hear from 3500, so it hears that early start.
+        let policy = FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(60), replayBufferFrames: 100_000, replayPrerollFrames: 1000)
+        let session = try makeSession([
+            engine("primary", lag: 500, faults: [.throwsOnFeed(atFrame: 6000)]),
+            engine("fallback", words: early),
+        ], policy: policy)
+        let snapshot = try await run(session)
+        XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
+        XCTAssertEqual(snapshot.finalized.first { $0.text == "keeps" }?.range, 4250..<5750)
+        XCTAssertEqual(snapshot.acceptedAcrossSeam, 1)
+        XCTAssertEqual(TranscriptAuditor.audit(snapshot), [])
+    }
+
+    /// The primary hangs inside a call that ignores cancellation (a stuck native runtime). The
+    /// deadline must still move the session on; the stuck call is abandoned.
+    func testEngineThatIgnoresCancellationIsAbandonedAtTheDeadline() async throws {
+        let gate = Gate()
+        let signal = Signal()
+        let session = try makeSession(
+            [LateAnswerEngine(id: "stuck", gate: gate, signal: signal), engine("fallback")],
+            sleep: { _ in try await signal.wait() })
+        let snapshot = try await run(session)
+        await gate.open() // let the abandoned call finally return
+        XCTAssertEqual(snapshot.state, .finished("fallback"))
+        XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
+        XCTAssertFalse(snapshot.finalized.contains { $0.text == "late" })
+        XCTAssertEqual(snapshot.failovers.first?.cause.timedOut, true)
     }
 
     /// The fallback hears "buffer keeps" as one word. It overlaps "buffer", already transcribed,
@@ -478,21 +512,21 @@ final class TranscriptionSessionTests: XCTestCase {
 
     /// The engine ignores cancellation and answers after the session was cancelled. The answer
     /// must be discarded: the transcript was already settled.
-    func testLateAnswerFromACancelledCallIsDiscarded() async throws {
+    func testCancelReturnsWithoutWaitingForAStuckCallAndItsLateAnswerIsDiscarded() async throws {
         let gate = Gate()
         let session = try makeSession([LateAnswerEngine(gate: gate)])
         await session.start()
         let producer = Task { try await session.ingest(AudioChunk(start: 0, frameCount: 500)) }
         try await waitUntil { await gate.isWaiting }
-        let canceller = Task { await session.cancel() }
-        try await waitUntil { await session.snapshot.state == .failed(.cancelled) }
+        let snapshot = await session.cancel() // returns although the engine call is still stuck
         await gate.open()
-        let snapshot = await canceller.value
         try await producer.value
-        XCTAssertEqual(snapshot.finalized, [], "the late word must not be applied")
-        XCTAssertEqual(snapshot.gaps, [0..<500])
+        try await Task.sleep(for: .milliseconds(50)) // give the late answer every chance to land
         let later = await session.snapshot
-        XCTAssertEqual(later, snapshot)
+        XCTAssertEqual(snapshot.state, .failed(.cancelled))
+        XCTAssertEqual(snapshot.finalized, [])
+        XCTAssertEqual(snapshot.gaps, [0..<500])
+        XCTAssertEqual(later, snapshot, "the late answer changed nothing, not even a counter")
     }
 
     /// Conditions are read at every routing decision: the heavy engine is skipped while the phone

@@ -25,7 +25,7 @@ MUTANTS = [
      "a word reaching past the heard audio is accepted"),
     ("TranscriptLedger.swift", "if let last = gaps.last, last.upperBound == watermark {", "if let last = gaps.last, false {",
      "adjacent gaps are not merged"),
-    ("TranscriptLedger.swift", "        watermark = position\n        volatile.removeAll { $0.range.lowerBound < watermark }\n", "        watermark = position\n",
+    ("TranscriptLedger.swift", "        watermark = position\n        trimVolatile()\n", "        watermark = position\n",
      "volatile words behind the watermark linger"),
     ("TranscriptionSession.swift", "let target = max(oldest, ledger.watermark - policy.replayPrerollFrames)",
      "let target = buffer.end", "failover skips replay of unfinalized audio"),
@@ -44,7 +44,7 @@ MUTANTS = [
      "finish leaves unfinalized audio unsettled"),
     ("TranscriptionSession.swift", "        ledger.declareGap(upTo: buffer.end)\n        if let failure {", "        if let failure {",
      "stopping recognition does not declare the remaining audio lost"),
-    ("TranscriptionSession.swift", "            work.cancel()\n            return true\n", "            return false\n",
+    ("TranscriptionSession.swift", "            if await race.settle(.failure(SpeechFailoverError.timedOut)) { work.cancel() }\n", "",
      "engine calls have no timeout (a hung engine hangs the session)"),
     ("TranscriptionSession.swift", "heardThrough = max(heardThrough, next.end)", "heardThrough = next.start",
      "the session under-reports what the engine heard"),
@@ -69,23 +69,29 @@ MUTANTS = [
      "words inside a declared gap are counted as duplicates"),
     ("TranscriptLedger.swift", "} else if word.range.upperBound <= watermark {", "} else if true {",
      "words crossing the watermark are dropped as duplicates (seam loss is silent)"),
-    ("TranscriptLedger.swift", "if previousEnd - word.range.lowerBound <= seamToleranceFrames {", "if false {",
+    ("TranscriptLedger.swift", "if previous.upperBound - word.range.lowerBound <= allowance {", "if false {",
      "every word crossing the watermark is dropped (no seam tolerance)"),
-    ("TranscriptLedger.swift", "if previousEnd - word.range.lowerBound <= seamToleranceFrames {", "if true {",
+    ("TranscriptLedger.swift", "if previous.upperBound - word.range.lowerBound <= allowance {", "if true {",
      "a re-heard word crossing the watermark is appended again"),
     ("TranscriptLedger.swift", "                        declareGap(upTo: word.range.upperBound)\n                    }", "                    }",
      "a dropped seam word's audio is not declared lost"),
-    ("TranscriptLedger.swift", "accept(max(word.range.lowerBound, previousEnd)..<word.range.upperBound, word, engine)",
+    ("TranscriptLedger.swift", "accept(max(word.range.lowerBound, previous.upperBound)..<word.range.upperBound, word, engine)",
      "accept(word.range, word, engine)", "an accepted seam word overlaps the previous word"),
     ("TranscriptLedger.swift", "for word in words.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {",
      "for word in words {", "an out-of-order batch loses words"),
     ("TranscriptionSession.swift", "withDeadline(policy.startTimeout)", "withDeadline(policy.callTimeout)",
      "engine start uses the feed timeout"),
-    ("TranscriptionSession.swift", "                guard epoch == myEpoch else { continue } // replaced or cancelled meanwhile\n", "",
-     "a late result from a cancelled call is applied"),
+    ("TranscriptLedger.swift", "if previous.upperBound - word.range.lowerBound <= allowance {",
+     "if previous.upperBound - word.range.lowerBound < allowance {", "overlap exactly at the seam allowance is dropped"),
+    ("TranscriptLedger.swift", "let allowance = min(seamToleranceFrames, (previous.upperBound - previous.lowerBound) / 2)",
+     "let allowance = seamToleranceFrames", "a short re-heard word passes as a new word (no half-length cap)"),
+    ("TranscriptLedger.swift", "} else if word.range.upperBound - watermark <= seamToleranceFrames {", "} else if false {",
+     "a repeat with a tiny tail declares a spurious loss"),
+    ("TranscriptLedger.swift", "            guard token.range.lowerBound < watermark else { return token }\n            return TranscriptToken(range: watermark..<token.range.upperBound, text: token.text, engine: token.engine)\n",
+     "            return token.range.lowerBound < watermark ? nil : token\n", "the replacement's first guess at the seam is hidden"),
     ("TranscriptionSession.swift", "            finishTask?.cancel() // a finish() already waiting on the engine is interrupted too\n", "",
      "cancel() cannot interrupt a finish() waiting on the engine"),
-    ("TranscriptLedger.swift", "            volatile.removeAll { $0.range.lowerBound < watermark }\n            return clamped", "            return clamped",
+    ("TranscriptLedger.swift", "            trimVolatile()\n            return clamped", "            return clamped",
      "accepted words leave stale volatile words behind"),
     ("TranscriptionSession.swift", "        if case .failed = state {\n            ledger.declareGap(upTo: buffer.end)\n", "        if case .failed = state {\n",
      "audio accepted after recognition stopped is left unsettled until finish"),
@@ -127,9 +133,9 @@ def main() -> int:
     if not head:
         print("run this from a git checkout with at least one commit, so the result names the commit it tested")
         return 2
-    dirty = subprocess.run(["git", "status", "--porcelain", "Sources", "Tests"], capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip()
     if dirty:
-        print("Sources or Tests have uncommitted changes; commit first so the result describes the commit it names")
+        print("the working tree has uncommitted changes; commit first so the result describes the commit it names")
         return 2
     version = subprocess.run(["swift", "--version"], capture_output=True, text=True).stdout.strip().splitlines()
     print(f"commit: {head}")

@@ -177,18 +177,21 @@ struct GatedOverclaimStream: RecognitionStream {
 /// First `feed` waits for the gate while ignoring task cancellation (it polls with `try?`), then
 /// returns a finalized word anyway: the late answer of a call the session already abandoned.
 struct LateAnswerEngine: TranscriptionEngine {
-    let id: EngineID = "late"
+    var id: EngineID = "late"
     let capabilities = EngineCapabilities(locales: ["en-US"], residentMemoryMB: 100, requiresInstalledAsset: false, isThermallyHeavy: false)
     let gate: Gate
+    var signal: Signal?
 
-    func makeStream(locale: String) async throws -> any RecognitionStream { LateAnswerStream(gate: gate) }
+    func makeStream(locale: String) async throws -> any RecognitionStream { LateAnswerStream(gate: gate, signal: signal) }
 }
 
 struct LateAnswerStream: RecognitionStream {
     let gate: Gate
+    let signal: Signal?
 
     func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent] {
         await gate.markWaiting()
+        await signal?.set()
         while await !gate.isOpen { try? await Task.sleep(for: .milliseconds(1)) }
         return [.finalized([RecognizedWord(range: chunk.start..<chunk.end, text: "late")], through: chunk.end)]
     }

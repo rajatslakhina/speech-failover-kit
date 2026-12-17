@@ -13,8 +13,9 @@ public struct FailoverPolicy: Sendable, Equatable {
     /// can mean loading a model, which takes far longer than recognising a chunk.
     public var startTimeout: Duration
     /// How far a word crossing the watermark after a failover may overlap the last transcribed word
-    /// and still count as a new word (see `TranscriptLedger`). Should be smaller than your
-    /// shortest word and larger than the boundary disagreement between your engines.
+    /// and still count as a new word (further capped at half that word's length; see
+    /// `TranscriptLedger`). Choose it above the boundary disagreement between your engines, with
+    /// tolerance + disagreement below your shortest word.
     public var seamToleranceFrames: Int64
     /// How much audio is kept for replay. Audio a failed engine had heard but not finalized can be
     /// replayed only if it is still inside this window; older audio is declared lost.

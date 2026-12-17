@@ -137,6 +137,40 @@ final class TranscriptLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.watermark, 130)
     }
 
+    /// Overlap exactly at the allowance is a new word; one frame more is a repeat.
+    func testSeamToleranceBoundary() {
+        var accepted = TranscriptLedger(seamToleranceFrames: 20)
+        accepted.apply(.finalized([word(0..<100, "a")], through: 100), from: "x", heardThrough: 400)
+        accepted.apply(.finalized([word(80..<200, "b")], through: 200), from: "y", heardThrough: 400)
+        XCTAssertEqual(accepted.finalized.map(\.text), ["a", "b"])
+        XCTAssertEqual(accepted.acceptedAcrossSeam, 1)
+
+        var dropped = TranscriptLedger(seamToleranceFrames: 20)
+        dropped.apply(.finalized([word(0..<100, "a")], through: 100), from: "x", heardThrough: 400)
+        dropped.apply(.finalized([word(79..<200, "b")], through: 200), from: "y", heardThrough: 400)
+        XCTAssertEqual(dropped.finalized.map(\.text), ["a"])
+        XCTAssertEqual(dropped.droppedStraddling, 1)
+        XCTAssertEqual(dropped.gaps, [100..<200])
+    }
+
+    /// With a generous tolerance, a short word heard again a little later must still not pass as a
+    /// new word: the allowance is capped at half the transcribed word's length.
+    func testShortReheardWordCrossingTheWatermarkIsNotWrittenTwice() {
+        var ledger = TranscriptLedger(seamToleranceFrames: 800)
+        ledger.apply(.finalized([word(1000..<1800, "a")], through: 1800), from: "x", heardThrough: 4000)
+        ledger.apply(.finalized([word(1050..<1850, "a")], through: 1850), from: "y", heardThrough: 4000)
+        XCTAssertEqual(ledger.finalized.map(\.text), ["a"])
+        XCTAssertEqual(ledger.droppedDuplicates, 1, "a 50-frame tail cannot hold a word: a plain repeat")
+        XCTAssertEqual(ledger.gaps, [])
+    }
+
+    func testVolatileWordReachingPastTheWatermarkIsKeptClampedToIt() {
+        var ledger = TranscriptLedger()
+        ledger.apply(.finalized([word(0..<100, "a")], through: 150), from: "x", heardThrough: 400)
+        ledger.apply(.volatile([word(120..<250, "b")]), from: "y", heardThrough: 400)
+        XCTAssertEqual(ledger.volatile.map(\.range), [150..<250])
+    }
+
     func testCrossingWordTouchingAGapExtendsTheGap() {
         var ledger = TranscriptLedger(seamToleranceFrames: 20)
         ledger.declareGap(upTo: 100)

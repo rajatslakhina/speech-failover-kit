@@ -74,9 +74,14 @@ final class PlaygroundModel {
         engines: [any TranscriptionEngine],
         report: @escaping @Sendable (SessionSnapshot) async -> Void
     ) async -> Result<SessionSnapshot, any Error> {
+        let conditions = scenario.conditions
+        let session: TranscriptionSession
         do {
-            let conditions = scenario.conditions
-            let session = try TranscriptionSession(engines: engines, locale: scenario.locale, policy: scenario.policy, conditions: { conditions })
+            session = try TranscriptionSession(engines: engines, locale: scenario.locale, policy: scenario.policy, conditions: { conditions })
+        } catch {
+            return .failure(error)
+        }
+        do {
             await session.start()
             let step = max(1, scenario.chunkFrames)
             var position: Int64 = 0
@@ -90,6 +95,8 @@ final class PlaygroundModel {
             }
             return .success(await session.finish())
         } catch {
+            // A replaced or abandoned run must not leave its session (and its engine) running.
+            _ = await session.cancel()
             return .failure(error)
         }
     }
@@ -189,8 +196,18 @@ private struct StatusHeader: View {
                 metric("\(snapshot.droppedDuplicates)", snapshot.droppedDuplicates == 1 ? "re-heard word dropped" : "re-heard words dropped")
                 metric(seconds(snapshot.lostFrames), "s declared lost")
             }
+            if snapshot.acceptedAcrossSeam > 0 {
+                Label(snapshot.acceptedAcrossSeam == 1
+                      ? "1 word started just behind the watermark and was kept across the seam"
+                      : "\(snapshot.acceptedAcrossSeam) words started just behind the watermark and were kept across the seam",
+                      systemImage: "arrow.left.and.right")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
             if snapshot.droppedStraddling > 0 {
-                Label("\(snapshot.droppedStraddling) word(s) at the seam overlapped a transcribed word; their audio is declared lost",
+                Label(snapshot.droppedStraddling == 1
+                      ? "1 word at the seam repeated a transcribed word and ran on past it; that extra audio is declared lost"
+                      : "\(snapshot.droppedStraddling) words at the seam repeated a transcribed word and ran on past it; that extra audio is declared lost",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)
