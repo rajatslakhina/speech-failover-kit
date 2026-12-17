@@ -4,20 +4,25 @@
 /// engine promise (words, or silence the engine declared final) or by a declared gap (audio the
 /// session knows it lost). Nothing after the watermark is settled.
 ///
-/// One rule keeps the transcript free of duplicates across failovers: **a finalized word is accepted
-/// only if it starts at or after the watermark.** When a new engine replays audio the old engine
-/// already finalized, the words it re-recognises start behind the watermark and are dropped and
-/// counted, never appended twice. Every drop is counted under the reason it happened:
+/// The rules that keep the transcript free of duplicates across failovers, applied to each
+/// finalized word in start order:
 ///
-/// - `droppedDuplicates`: the word lies wholly before the watermark, outside any gap. Audio that
-///   is already transcribed, heard again (pre-roll, chunk-granular replay, or an out-of-order
-///   engine).
-/// - `droppedStraddling`: the word starts before the watermark and ends after it. This happens
-///   only if an engine's `through` promise fell inside a word it had not finalized, which breaks
-///   the engine contract on `RecognitionEvent.finalized`. The word is dropped whole rather than
-///   half-kept; it is the one case where a spoken word can be missing without a declared gap,
-///   which is why it has its own counter.
-/// - `droppedInsideGaps`: the word overlaps audio already declared lost.
+/// 1. **A word that starts at or after the watermark is accepted.**
+/// 2. A word that lies wholly behind the watermark is audio already settled, heard again (pre-roll,
+///    chunk-granular replay, an engine finalizing out of order): dropped, `droppedDuplicates`.
+///    If it touches a declared gap instead, it is `droppedInsideGaps`.
+/// 3. A word that **crosses** the watermark is the seam case. Two honest engines rarely agree on
+///    word boundaries to the frame, so a replacement often reports the first unsettled word
+///    starting a little before the old engine's promise ended. If it overlaps the last transcribed
+///    word by at most `seamToleranceFrames`, it is a new word: it is accepted, its start clamped
+///    to the end of that word so no audio is covered twice (`acceptedAcrossSeam`). If it overlaps
+///    by more, it is taken to be that word heard again with different boundaries, or a different
+///    segmentation of it: it is dropped (`droppedStraddling`) and the audio from the watermark to
+///    its end is **declared lost**, so whatever else it contained is never silently missing.
+///    A crossing word that touches a declared gap is dropped the same way (`droppedInsideGaps`),
+///    with its tail also declared lost.
+///
+/// So every drop either repeats audio already in the transcript, or sits in audio declared lost.
 public struct TranscriptLedger: Sendable, Equatable {
     public private(set) var finalized: [TranscriptToken] = []
     public private(set) var volatile: [TranscriptToken] = []
@@ -27,11 +32,18 @@ public struct TranscriptLedger: Sendable, Equatable {
     public private(set) var droppedDuplicates: Int = 0
     public private(set) var droppedStraddling: Int = 0
     public private(set) var droppedInsideGaps: Int = 0
+    /// Words that crossed the watermark and were accepted with their start clamped (rule 3).
+    public private(set) var acceptedAcrossSeam: Int = 0
+    /// How far a word crossing the watermark may overlap the last transcribed word and still be
+    /// treated as a new word.
+    public let seamToleranceFrames: Int64
     /// Words rejected because their range is empty, starts before frame 0, or ends after the
     /// audio the engine has heard.
     public private(set) var droppedMalformed: Int = 0
 
-    public init() {}
+    public init(seamToleranceFrames: Int64 = 0) {
+        self.seamToleranceFrames = max(0, seamToleranceFrames)
+    }
 
     /// Applies one engine event. `heardThrough` is the end of the audio the session has fed this
     /// engine; an engine cannot finalize audio it has not heard, so a `through` past it is clamped.
@@ -46,23 +58,31 @@ public struct TranscriptLedger: Sendable, Equatable {
                 .map { TranscriptToken(range: $0.range, text: $0.text, engine: engine) }
             return false
         case .finalized(let words, let through):
-            for word in words {
+            // Engines report in order, but one that does not must not lose words to rule 2.
+            for word in words.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {
                 guard isWellFormed(word, heardThrough: heardThrough) else {
                     droppedMalformed = Saturating.increment(droppedMalformed)
                     continue
                 }
-                guard word.range.lowerBound >= watermark else {
-                    if overlapsGap(word.range) {
-                        droppedInsideGaps = Saturating.increment(droppedInsideGaps)
-                    } else if word.range.upperBound > watermark {
-                        droppedStraddling = Saturating.increment(droppedStraddling)
+                if word.range.lowerBound >= watermark {
+                    accept(word.range, word, engine)
+                } else if overlapsGap(word.range) {
+                    droppedInsideGaps = Saturating.increment(droppedInsideGaps)
+                    declareGap(upTo: word.range.upperBound) // no-op unless it crosses the watermark
+                } else if word.range.upperBound <= watermark {
+                    droppedDuplicates = Saturating.increment(droppedDuplicates)
+                } else {
+                    // Both values are in [0, Int64.max], so the subtraction cannot overflow.
+                    let previousEnd = finalized.last?.range.upperBound ?? 0
+                    if previousEnd - word.range.lowerBound <= seamToleranceFrames {
+                        // previousEnd <= watermark < upperBound, so the clamped range is not empty.
+                        accept(max(word.range.lowerBound, previousEnd)..<word.range.upperBound, word, engine)
+                        acceptedAcrossSeam = Saturating.increment(acceptedAcrossSeam)
                     } else {
-                        droppedDuplicates = Saturating.increment(droppedDuplicates)
+                        droppedStraddling = Saturating.increment(droppedStraddling)
+                        declareGap(upTo: word.range.upperBound)
                     }
-                    continue
                 }
-                finalized.append(TranscriptToken(range: word.range, text: word.text, engine: engine))
-                watermark = word.range.upperBound
             }
             let clamped = through > heardThrough
             advance(to: min(through, heardThrough))
@@ -70,6 +90,11 @@ public struct TranscriptLedger: Sendable, Equatable {
             volatile.removeAll { $0.range.lowerBound < watermark }
             return clamped
         }
+    }
+
+    private mutating func accept(_ range: Range<FramePosition>, _ word: RecognizedWord, _ engine: EngineID) {
+        finalized.append(TranscriptToken(range: range, text: word.text, engine: engine))
+        watermark = range.upperBound
     }
 
     /// Declares `[watermark, end)` lost and moves the watermark to `end`. Does nothing if `end` is

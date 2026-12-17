@@ -50,6 +50,7 @@ actor Gate {
     private(set) var isOpen = false
     private(set) var isWaiting = false
     func open() { isOpen = true }
+    func markWaiting() { isWaiting = true }
     func pass() async throws {
         guard !isOpen else { return }
         isWaiting = true
@@ -171,4 +172,47 @@ struct GatedOverclaimStream: RecognitionStream {
     }
 
     func finish() async throws -> [RecognitionEvent] { [] }
+}
+
+/// First `feed` waits for the gate while ignoring task cancellation (it polls with `try?`), then
+/// returns a finalized word anyway: the late answer of a call the session already abandoned.
+struct LateAnswerEngine: TranscriptionEngine {
+    let id: EngineID = "late"
+    let capabilities = EngineCapabilities(locales: ["en-US"], residentMemoryMB: 100, requiresInstalledAsset: false, isThermallyHeavy: false)
+    let gate: Gate
+
+    func makeStream(locale: String) async throws -> any RecognitionStream { LateAnswerStream(gate: gate) }
+}
+
+struct LateAnswerStream: RecognitionStream {
+    let gate: Gate
+
+    func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent] {
+        await gate.markWaiting()
+        while await !gate.isOpen { try? await Task.sleep(for: .milliseconds(1)) }
+        return [.finalized([RecognizedWord(range: chunk.start..<chunk.end, text: "late")], through: chunk.end)]
+    }
+
+    func finish() async throws -> [RecognitionEvent] { [] }
+}
+
+/// Records every deadline the session asks for, and never fires.
+actor DeadlineRecorder {
+    private(set) var requested: [Duration] = []
+    func record(_ duration: Duration) { requested.append(duration) }
+}
+
+/// Device conditions a test can change between failovers.
+final class ConditionsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: DeviceConditions
+    init(_ value: DeviceConditions) { self.value = value }
+    var current: DeviceConditions {
+        lock.lock(); defer { lock.unlock() }
+        return value
+    }
+    func set(_ newValue: DeviceConditions) {
+        lock.lock(); defer { lock.unlock() }
+        value = newValue
+    }
 }

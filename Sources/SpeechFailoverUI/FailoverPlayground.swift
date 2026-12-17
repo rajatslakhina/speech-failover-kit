@@ -190,7 +190,7 @@ private struct StatusHeader: View {
                 metric(seconds(snapshot.lostFrames), "s declared lost")
             }
             if snapshot.droppedStraddling > 0 {
-                Label("\(snapshot.droppedStraddling) word(s) dropped because an engine declared audio final mid-word",
+                Label("\(snapshot.droppedStraddling) word(s) at the seam overlapped a transcribed word; their audio is declared lost",
                       systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.orange)

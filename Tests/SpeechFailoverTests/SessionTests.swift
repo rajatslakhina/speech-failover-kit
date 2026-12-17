@@ -298,6 +298,7 @@ final class TranscriptionSessionTests: XCTestCase {
             (FailoverPolicy(startTimeout: .zero), "startTimeout must be > 0"),
             (FailoverPolicy(replayBufferFrames: 0), "replayBufferFrames must be > 0"),
             (FailoverPolicy(replayPrerollFrames: -1), "replayPrerollFrames must be >= 0"),
+            (FailoverPolicy(seamToleranceFrames: -1), "seamToleranceFrames must be >= 0"),
         ]
         for (policy, message) in cases {
             XCTAssertThrowsError(try makeSession([engine("a")], policy: policy)) {
@@ -339,8 +340,9 @@ final class TranscriptionSessionTests: XCTestCase {
 
     func testEngineThatHangsWhileFinishingTimesOutAndTheReplacementFinishes() async throws {
         let signal = Signal()
+        let probe = Probe()
         let session = try makeSession(
-            [ProbeEngine(id: "primary", probe: Probe(), hang: .finish, signal: signal), engine("fallback")],
+            [ProbeEngine(id: "primary", probe: probe, hang: .finish, signal: signal), engine("fallback")],
             sleep: { _ in try await signal.wait() })
         let snapshot = try await run(session)
         XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
@@ -348,6 +350,7 @@ final class TranscriptionSessionTests: XCTestCase {
         guard expectCount(snapshot.failovers, 1) else { return }
         XCTAssertEqual(snapshot.failovers[0].cause.call, .finish)
         XCTAssertTrue(snapshot.failovers[0].cause.timedOut)
+        try await waitUntil { await probe.cancelCalls == 1 } // the abandoned stream is told to release its model
     }
 
     func testCancelDeclaresTheRestLostCancelsTheStreamAndClosesTheSession() async throws {
@@ -422,5 +425,96 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(snapshot.overruns, 1)
         XCTAssertEqual(snapshot.gaps.first, 0..<2000)
         XCTAssertEqual(snapshot.failovers, [])
+    }
+
+    /// Real engines disagree on word boundaries. Here the fallback places every word 20 frames
+    /// earlier than the primary, so the first word it finalizes ("keeps") starts just behind the
+    /// primary's last promise. It must be kept, not dropped.
+    func testReplacementWithSlightlyDifferentWordBoundariesLosesNoWordAtTheSeam() async throws {
+        let shifted = script(sentence).map { RecognizedWord(range: ($0.range.lowerBound - 20)..<($0.range.upperBound - 20), text: $0.text) }
+        let session = try makeSession([
+            engine("primary", lag: 500, faults: [.throwsOnFeed(atFrame: 6000)]),
+            engine("fallback", words: shifted),
+        ])
+        let snapshot = try await run(session)
+        XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
+        XCTAssertEqual(snapshot.acceptedAcrossSeam, 1)
+        XCTAssertEqual(snapshot.gaps, [])
+        XCTAssertEqual(TranscriptAuditor.audit(snapshot), [])
+    }
+
+    /// The fallback hears "buffer keeps" as one word. It overlaps "buffer", already transcribed,
+    /// far beyond the tolerance: dropped, and the audio it covers past the watermark is declared
+    /// lost, so "keeps" is visibly missing rather than silently.
+    func testReplacementThatMergesAcrossTheSeamDeclaresTheMergedTailLost() async throws {
+        var merged = script(sentence)
+        merged.replaceSubrange(2...3, with: [RecognizedWord(range: 3250..<5750, text: "buffer keeps")])
+        let policy = FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(60), replayBufferFrames: 100_000, replayPrerollFrames: 2000)
+        let session = try makeSession([
+            engine("primary", lag: 500, faults: [.throwsOnFeed(atFrame: 6000)]),
+            engine("fallback", words: merged),
+        ], policy: policy)
+        let snapshot = try await run(session)
+        XCTAssertEqual(snapshot.droppedStraddling, 1)
+        XCTAssertEqual(snapshot.gaps, [4750..<5750])
+        XCTAssertEqual(snapshot.finalized.map(\.text).filter { $0 == "buffer" }.count, 1)
+        XCTAssertFalse(snapshot.finalized.contains { $0.text.contains("keeps") })
+        XCTAssertEqual(TranscriptAuditor.audit(snapshot), [])
+    }
+
+    func testStartUsesStartTimeoutAndFeedAndFinishUseCallTimeout() async throws {
+        let recorder = DeadlineRecorder()
+        let policy = FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(61), startTimeout: .seconds(97), replayBufferFrames: 100_000, replayPrerollFrames: 0)
+        let session = try makeSession([engine("primary")], policy: policy, sleep: { duration in
+            await recorder.record(duration)
+            try await Task.sleep(for: .seconds(3_600))
+        })
+        _ = try await run(session)
+        let requested = await recorder.requested
+        guard requested.count > 2 else { return XCTFail("expected a start, feeds and a finish, got \(requested)") }
+        XCTAssertEqual(requested.first, .seconds(97), "makeStream")
+        XCTAssertEqual(Set(requested.dropFirst()), [.seconds(61)], "feed and finish")
+    }
+
+    /// The engine ignores cancellation and answers after the session was cancelled. The answer
+    /// must be discarded: the transcript was already settled.
+    func testLateAnswerFromACancelledCallIsDiscarded() async throws {
+        let gate = Gate()
+        let session = try makeSession([LateAnswerEngine(gate: gate)])
+        await session.start()
+        let producer = Task { try await session.ingest(AudioChunk(start: 0, frameCount: 500)) }
+        try await waitUntil { await gate.isWaiting }
+        let canceller = Task { await session.cancel() }
+        try await waitUntil { await session.snapshot.state == .failed(.cancelled) }
+        await gate.open()
+        let snapshot = await canceller.value
+        try await producer.value
+        XCTAssertEqual(snapshot.finalized, [], "the late word must not be applied")
+        XCTAssertEqual(snapshot.gaps, [0..<500])
+        let later = await session.snapshot
+        XCTAssertEqual(later, snapshot)
+    }
+
+    /// Conditions are read at every routing decision: the heavy engine is skipped while the phone
+    /// is hot, then chosen at the failover after it cooled down.
+    func testRouterRereadsDeviceConditionsAtFailover() async throws {
+        let hot = DeviceConditions(availableMemoryMB: 4096, thermal: .serious, installedAssets: [])
+        let box = ConditionsBox(hot)
+        let session = try TranscriptionSession(
+            engines: [
+                engine("heavy", caps: capabilities(heavy: true)),
+                engine("light", faults: [.throwsOnFeed(atFrame: 3000)]),
+            ],
+            locale: "en-US",
+            policy: FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(60), replayBufferFrames: 100_000, replayPrerollFrames: 0),
+            conditions: { box.current },
+            sleep: neverTimesOut)
+        await session.start()
+        let first = await session.snapshot
+        XCTAssertEqual(first.state, .running("light"))
+        box.set(roomyDevice)
+        let snapshot = try await { try await feed(session, to: sentenceEnd); return await session.finish() }()
+        XCTAssertEqual(snapshot.state, .finished("heavy"))
+        XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
     }
 }

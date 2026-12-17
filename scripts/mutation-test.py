@@ -17,7 +17,7 @@ SRC = "Sources/SpeechFailover/"
 
 # (file, exact original text, replacement, what the mutant breaks)
 MUTANTS = [
-    ("TranscriptLedger.swift", "guard word.range.lowerBound >= watermark else {", "guard true else {",
+    ("TranscriptLedger.swift", "if word.range.lowerBound >= watermark {", "if true {",
      "replayed words are appended again (no de-duplication)"),
     ("TranscriptLedger.swift", "advance(to: min(through, heardThrough))", "advance(to: through)",
      "an engine may finalize audio it has not heard"),
@@ -61,14 +61,28 @@ MUTANTS = [
      "} else if caps.residentMemoryMB >= conditions.availableMemoryMB {", "exact memory fit rejected"),
     ("TranscriptAuditor.swift", "} else if current.overlaps(previous) {", "} else if false {",
      "auditor misses duplicated audio"),
-    ("TranscriptAuditor.swift", "if snapshot.isFinished && snapshot.watermark != snapshot.audioEnd {", "if false {",
+    ("TranscriptAuditor.swift", "if let settledThrough, settledThrough != audioEnd {", "if false, let settledThrough, settledThrough != audioEnd {",
      "auditor misses unsettled audio"),
     ("ScriptedEngine.swift", "            through = straddling.range.lowerBound\n", "",
      "scripted engine declares the middle of a word final"),
     ("TranscriptLedger.swift", "if overlapsGap(word.range) {", "if false {",
      "words inside a declared gap are counted as duplicates"),
-    ("TranscriptLedger.swift", "} else if word.range.upperBound > watermark {", "} else if false {",
-     "words straddling the watermark are counted as duplicates"),
+    ("TranscriptLedger.swift", "} else if word.range.upperBound <= watermark {", "} else if true {",
+     "words crossing the watermark are dropped as duplicates (seam loss is silent)"),
+    ("TranscriptLedger.swift", "if previousEnd - word.range.lowerBound <= seamToleranceFrames {", "if false {",
+     "every word crossing the watermark is dropped (no seam tolerance)"),
+    ("TranscriptLedger.swift", "if previousEnd - word.range.lowerBound <= seamToleranceFrames {", "if true {",
+     "a re-heard word crossing the watermark is appended again"),
+    ("TranscriptLedger.swift", "                        declareGap(upTo: word.range.upperBound)\n                    }", "                    }",
+     "a dropped seam word's audio is not declared lost"),
+    ("TranscriptLedger.swift", "accept(max(word.range.lowerBound, previousEnd)..<word.range.upperBound, word, engine)",
+     "accept(word.range, word, engine)", "an accepted seam word overlaps the previous word"),
+    ("TranscriptLedger.swift", "for word in words.sorted(by: { $0.range.lowerBound < $1.range.lowerBound }) {",
+     "for word in words {", "an out-of-order batch loses words"),
+    ("TranscriptionSession.swift", "withDeadline(policy.startTimeout)", "withDeadline(policy.callTimeout)",
+     "engine start uses the feed timeout"),
+    ("TranscriptionSession.swift", "                guard epoch == myEpoch else { continue } // replaced or cancelled meanwhile\n", "",
+     "a late result from a cancelled call is applied"),
     ("TranscriptLedger.swift", "            volatile.removeAll { $0.range.lowerBound < watermark }\n            return clamped", "            return clamped",
      "accepted words leave stale volatile words behind"),
     ("TranscriptionSession.swift", "        if case .failed = state {\n            ledger.declareGap(upTo: buffer.end)\n", "        if case .failed = state {\n",
@@ -82,8 +96,8 @@ MUTANTS = [
     ("TranscriptionSession.swift", "where ledger.apply(event, from: engine, heardThrough: heardThrough)",
      "where ledger.apply(event, from: engine, heardThrough: buffer.end)", "over-claims are clamped to buffered, not heard, audio"),
     ("TranscriptionSession.swift", "            Task { await old.cancel() }\n", "", "abandoned streams are never told to cancel"),
-    ("TranscriptAuditor.swift", "for (index, token) in snapshot.finalized.enumerated() where !inBounds(token.range) {",
-     "for (index, token) in snapshot.finalized.enumerated() where false {", "auditor misses tokens outside the audio"),
+    ("TranscriptAuditor.swift", "for (index, token) in tokens.enumerated() where !inBounds(token.range) {",
+     "for (index, token) in tokens.enumerated() where false {", "auditor misses tokens outside the audio"),
 ]
 
 
@@ -94,7 +108,7 @@ def builds(root: str) -> bool:
 
 def run_tests(root: str) -> bool:
     """True if the suite passes. A suite that hangs past the timeout counts as failing: some
-    mutants make a test wait forever on a store operation that never completes."""
+    mutants make a test wait forever on an engine call that never returns."""
     process = subprocess.Popen(["swift", "test", "--skip-build"], cwd=root, stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, start_new_session=True)
     try:
@@ -110,6 +124,10 @@ def main() -> int:
     head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], capture_output=True, text=True).stdout.strip()
     if not head:
         print("run this from a git checkout with at least one commit, so the result names the commit it tested")
+        return 2
+    dirty = subprocess.run(["git", "status", "--porcelain", "Sources", "Tests"], capture_output=True, text=True).stdout.strip()
+    if dirty:
+        print("Sources or Tests have uncommitted changes; commit first so the result describes the commit it names")
         return 2
     version = subprocess.run(["swift", "--version"], capture_output=True, text=True).stdout.strip().splitlines()
     print(f"commit: {head}")

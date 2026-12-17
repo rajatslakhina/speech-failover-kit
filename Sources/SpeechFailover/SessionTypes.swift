@@ -12,6 +12,10 @@ public struct FailoverPolicy: Sendable, Equatable {
     /// The longest `makeStream` may take. Separate from `callTimeout` because starting an engine
     /// can mean loading a model, which takes far longer than recognising a chunk.
     public var startTimeout: Duration
+    /// How far a word crossing the watermark after a failover may overlap the last transcribed word
+    /// and still count as a new word (see `TranscriptLedger`). Should be smaller than your
+    /// shortest word and larger than the boundary disagreement between your engines.
+    public var seamToleranceFrames: Int64
     /// How much audio is kept for replay. Audio a failed engine had heard but not finalized can be
     /// replayed only if it is still inside this window; older audio is declared lost.
     public var replayBufferFrames: Int64
@@ -21,14 +25,16 @@ public struct FailoverPolicy: Sendable, Equatable {
     /// is why the rule exists. Limited by what the replay buffer still holds.
     public var replayPrerollFrames: Int64
 
-    /// The defaults assume 16 kHz audio: 10 s of replay buffer and 0.5 s of pre-roll.
-    public init(maxFailovers: Int = 3, failuresPerEngine: Int = 1, callTimeout: Duration = .seconds(2), startTimeout: Duration = .seconds(15), replayBufferFrames: Int64 = 16_000 * 10, replayPrerollFrames: Int64 = 8_000) {
+    /// The defaults assume 16 kHz audio: 10 s of replay buffer, 0.5 s of pre-roll, 50 ms of seam
+    /// tolerance.
+    public init(maxFailovers: Int = 3, failuresPerEngine: Int = 1, callTimeout: Duration = .seconds(2), startTimeout: Duration = .seconds(15), replayBufferFrames: Int64 = 16_000 * 10, replayPrerollFrames: Int64 = 8_000, seamToleranceFrames: Int64 = 800) {
         self.maxFailovers = maxFailovers
         self.failuresPerEngine = failuresPerEngine
         self.callTimeout = callTimeout
         self.startTimeout = startTimeout
         self.replayBufferFrames = replayBufferFrames
         self.replayPrerollFrames = replayPrerollFrames
+        self.seamToleranceFrames = seamToleranceFrames
     }
 
     func validate() throws {
@@ -38,6 +44,7 @@ public struct FailoverPolicy: Sendable, Equatable {
         guard startTimeout > .zero else { throw SpeechFailoverError.invalidConfiguration("startTimeout must be > 0") }
         guard replayBufferFrames > 0 else { throw SpeechFailoverError.invalidConfiguration("replayBufferFrames must be > 0") }
         guard replayPrerollFrames >= 0 else { throw SpeechFailoverError.invalidConfiguration("replayPrerollFrames must be >= 0") }
+        guard seamToleranceFrames >= 0 else { throw SpeechFailoverError.invalidConfiguration("seamToleranceFrames must be >= 0") }
     }
 }
 
@@ -119,6 +126,7 @@ public struct SessionSnapshot: Sendable, Equatable {
     public let droppedDuplicates: Int
     public let droppedStraddling: Int
     public let droppedInsideGaps: Int
+    public let acceptedAcrossSeam: Int
     public let droppedMalformed: Int
     /// Finalization promises clamped because they claimed audio the engine had not heard.
     public let clampedFinalizations: Int
@@ -128,9 +136,9 @@ public struct SessionSnapshot: Sendable, Equatable {
 
     /// The books close: once finished, every frame of accepted audio is covered by an engine's
     /// finalization promise or by a declared gap. `finish()` establishes this by construction (it
-    /// declares whatever is left as lost), so it is a postcondition, not a detector. It cannot see
-    /// a word an engine promised past without emitting; `droppedStraddling` and the package's
-    /// property test cover that.
+    /// declares whatever is left as lost), so it is a postcondition, not a detector: it says
+    /// nothing is unaccounted, and `gaps` say how much was lost. It cannot see a word an engine
+    /// promised past without ever emitting it; the package's property test checks that.
     public var isFullyAccounted: Bool { isFinished && watermark == audioEnd }
 
     /// Failures after which another engine took over.

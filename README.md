@@ -4,7 +4,9 @@
 
 Engine-agnostic Swift 6 package: it ships the failover core, a deterministic scripted engine and SwiftUI views, not adapters for real recognisers (see [Honest limits](#honest-limits) and the [adapter sketch](#what-an-adapter-looks-like)).
 
-Demo app: DEMO_LINK_BLOCK
+**Demo app:** [speech-failover-demo-app](https://github.com/rajatslakhina/speech-failover-demo-app), five reproducible failure scenarios on the iOS Simulator. Below, the large model hangs, the deadline fires, and 0.85 s it had not finalized has already left the replay buffer, so it is declared lost (red) instead of silently skipped:
+
+<img src="https://raw.githubusercontent.com/rajatslakhina/speech-failover-demo-app/main/Demo/Screenshots/hang.png" width="320" alt="Demo app after a hang: 15 words transcribed, 0.85 s declared lost, one engine switch">
 
 ```swift
 let session = try TranscriptionSession(

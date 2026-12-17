@@ -45,7 +45,7 @@ public struct TranscriptTimelineView: View {
         }
         .frame(height: 44)
         .accessibilityElement()
-        .accessibilityLabel("Audio timeline: \(snapshot.finalized.count) words, \(snapshot.gaps.count) lost spans, \(snapshot.failovers.count) failovers")
+        .accessibilityLabel("Audio timeline: \(snapshot.finalized.count) words, \(snapshot.gaps.count) lost spans, \(snapshot.engineSwitches) engine switches")
     }
 }
 

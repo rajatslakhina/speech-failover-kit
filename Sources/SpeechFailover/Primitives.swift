@@ -89,9 +89,10 @@ public enum RecognitionEvent: Sendable, Equatable {
     /// before `through` is final, including silence that produced no words. `through` is what
     /// lets the session tell "nothing was said" apart from "nothing was recognised".
     ///
-    /// Contract: `through` must not fall inside a word the engine has not finalized yet. A word
-    /// that starts before an earlier `through` and is finalized later is dropped (and counted in
-    /// `droppedStraddling`), because the session has already settled the audio it starts in.
+    /// `through` should not fall inside a word the engine has not finalized yet. If it does (or a
+    /// replacement engine places a word boundary differently), the word later crosses the
+    /// watermark and is handled by the ledger's seam rule: accepted with its start clamped, or
+    /// dropped with its audio declared lost. It is never silently missing.
     case finalized([RecognizedWord], through: FramePosition)
 }
 

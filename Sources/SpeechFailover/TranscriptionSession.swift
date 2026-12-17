@@ -24,7 +24,7 @@ public actor TranscriptionSession {
     private let sleep: @Sendable (Duration) async throws -> Void
 
     private var buffer: AudioRingBuffer
-    private var ledger = TranscriptLedger()
+    private var ledger: TranscriptLedger
     private var state: SessionState = .idle
     private var stream: (any RecognitionStream)?
     /// Incremented whenever `stream` changes. Results are applied only if it is unchanged.
@@ -53,7 +53,8 @@ public actor TranscriptionSession {
     ///   - conditions: read each time an engine is chosen, so routing sees the device as it is
     ///     at that moment (memory freed, phone cooled down).
     ///   - sleep: the timer behind the deadlines; `nil` means `Task.sleep(for:)`. Injectable so
-    ///     tests decide when it fires.
+    ///     tests decide when it fires. It must throw promptly when its task is cancelled: every
+    ///     engine call waits for its timer to wind down.
     public init(
         engines: [any TranscriptionEngine],
         locale: String,
@@ -77,6 +78,7 @@ public actor TranscriptionSession {
         // the deadline's timer task aborted with "freed pointer was not the last allocation".
         self.sleep = sleep ?? Self.realTimer
         self.buffer = try AudioRingBuffer(capacityFrames: policy.replayBufferFrames)
+        self.ledger = TranscriptLedger(seamToleranceFrames: policy.seamToleranceFrames)
     }
 
     private static func realTimer(_ duration: Duration) async throws {
@@ -129,11 +131,12 @@ public actor TranscriptionSession {
     /// snapshot once the in-flight call has returned, so an engine that ignores cancellation
     /// delays it.
     public func cancel() async -> SessionSnapshot {
-        if !closed, !isTerminal {
+        if !isTerminal {
             closed = true
             stopRecognition(.cancelled, failure: nil)
             startTask?.cancel()
             pumpTask?.cancel()
+            finishTask?.cancel() // a finish() already waiting on the engine is interrupted too
         }
         return await finish()
     }
@@ -313,12 +316,10 @@ public actor TranscriptionSession {
 
     /// Runs `operation`, or throws `SpeechFailoverError.timedOut` if `timeout` passes first.
     /// When the timer wins, the operation is cancelled; an engine that ignores cancellation keeps
-    /// this call waiting until it returns. If the operation still succeeds after the timer fired,
-    /// its value is used: the deadline exists to unstick the session, not to discard work.
-    ///
-    /// Two unstructured tasks rather than a task group: a throwing task group raced this way hit
-    /// a Swift runtime abort ("freed pointer was not the last allocation") under the Xcode 26.6
-    /// toolchain on CI, while this shape has no task-allocator stack discipline to violate.
+    /// this call waiting until it returns. A value that still arrives after the timer fired is
+    /// used: the deadline exists to unstick the session, not to discard work. An error counts as a
+    /// timeout only if the timer fired and the operation then ended in `CancellationError`.
+    /// Cancelling the calling task cancels both.
     private func withDeadline<T: Sendable>(_ timeout: Duration, _ operation: @escaping @Sendable () async throws -> T) async throws -> T {
         let sleep = self.sleep
         let work = Task { try await operation() }
@@ -342,7 +343,7 @@ public actor TranscriptionSession {
         case .success(let value):
             return value
         case .failure(let error):
-            if await timer.value { throw SpeechFailoverError.timedOut }
+            if error is CancellationError, await timer.value { throw SpeechFailoverError.timedOut }
             throw error
         }
     }
@@ -361,6 +362,7 @@ public actor TranscriptionSession {
             droppedDuplicates: ledger.droppedDuplicates,
             droppedStraddling: ledger.droppedStraddling,
             droppedInsideGaps: ledger.droppedInsideGaps,
+            acceptedAcrossSeam: ledger.acceptedAcrossSeam,
             droppedMalformed: ledger.droppedMalformed,
             clampedFinalizations: clampedFinalizations,
             overruns: overruns,

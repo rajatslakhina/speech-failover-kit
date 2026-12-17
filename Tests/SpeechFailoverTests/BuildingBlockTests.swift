@@ -92,18 +92,65 @@ final class TranscriptLedgerTests: XCTestCase {
         XCTAssertEqual(ledger.watermark, 250)
     }
 
-    func testDroppedWordsAreCountedByReason() {
+    func testWordsBehindTheWatermarkAreDroppedAsDuplicatesOrInsideGaps() {
         var ledger = TranscriptLedger()
         ledger.declareGap(upTo: 100)
-        // Promise through 250 while a word 200..<300 is still in progress (a contract breach).
         ledger.apply(.finalized([word(100..<200, "a")], through: 250), from: "x", heardThrough: 400)
-        ledger.apply(.finalized([word(50..<150, "in-gap"), word(150..<200, "dup"), word(200..<300, "straddles")], through: 300),
-                     from: "y", heardThrough: 400)
+        ledger.apply(.finalized([word(50..<150, "in-gap"), word(150..<200, "dup")], through: 250), from: "y", heardThrough: 400)
         XCTAssertEqual(ledger.finalized.map(\.text), ["a"])
         XCTAssertEqual(ledger.droppedInsideGaps, 1)
         XCTAssertEqual(ledger.droppedDuplicates, 1)
+        XCTAssertEqual(ledger.watermark, 250)
+        XCTAssertEqual(ledger.gaps, [0..<100])
+    }
+
+    /// The old engine promised through 150 (after "a"); the replacement places the next word's
+    /// start at 120. It overlaps no transcribed word, so it is a new word, kept with its start.
+    func testWordCrossingTheWatermarkWithoutOverlapIsAcceptedAcrossTheSeam() {
+        var ledger = TranscriptLedger(seamToleranceFrames: 20)
+        ledger.apply(.finalized([word(0..<100, "a")], through: 150), from: "x", heardThrough: 400)
+        ledger.apply(.finalized([word(120..<250, "b")], through: 250), from: "y", heardThrough: 400)
+        XCTAssertEqual(ledger.finalized.map(\.text), ["a", "b"])
+        XCTAssertEqual(ledger.finalized.last?.range, 120..<250)
+        XCTAssertEqual(ledger.acceptedAcrossSeam, 1)
+        XCTAssertEqual(ledger.gaps, [])
+    }
+
+    func testCrossingWordOverlappingThePreviousWordWithinToleranceIsClampedToIt() {
+        var ledger = TranscriptLedger(seamToleranceFrames: 20)
+        ledger.apply(.finalized([word(0..<100, "a")], through: 100), from: "x", heardThrough: 400)
+        ledger.apply(.finalized([word(90..<200, "b")], through: 200), from: "y", heardThrough: 400)
+        XCTAssertEqual(ledger.finalized.map(\.range), [0..<100, 100..<200], "no audio covered twice")
+        XCTAssertEqual(TranscriptAuditor.audit(tokens: ledger.finalized, gaps: ledger.gaps), [])
+    }
+
+    /// The replacement hears "a" again with a later end (or as one word with what follows). It
+    /// overlaps "a" by more than the tolerance, so it is dropped, and the audio from the
+    /// watermark to its end is declared lost rather than silently settled.
+    func testCrossingWordOverlappingThePreviousWordBeyondToleranceIsDroppedAndItsTailDeclaredLost() {
+        var ledger = TranscriptLedger(seamToleranceFrames: 20)
+        ledger.apply(.finalized([word(0..<100, "a")], through: 100), from: "x", heardThrough: 400)
+        ledger.apply(.finalized([word(5..<130, "a-and-more")], through: 130), from: "y", heardThrough: 400)
+        XCTAssertEqual(ledger.finalized.map(\.text), ["a"])
         XCTAssertEqual(ledger.droppedStraddling, 1)
-        XCTAssertEqual(ledger.watermark, 300)
+        XCTAssertEqual(ledger.gaps, [100..<130])
+        XCTAssertEqual(ledger.watermark, 130)
+    }
+
+    func testCrossingWordTouchingAGapExtendsTheGap() {
+        var ledger = TranscriptLedger(seamToleranceFrames: 20)
+        ledger.declareGap(upTo: 100)
+        ledger.apply(.finalized([word(50..<150, "x")], through: 150), from: "y", heardThrough: 400)
+        XCTAssertEqual(ledger.finalized, [])
+        XCTAssertEqual(ledger.droppedInsideGaps, 1)
+        XCTAssertEqual(ledger.gaps, [0..<150])
+    }
+
+    func testOutOfOrderBatchIsAppliedInStartOrder() {
+        var ledger = TranscriptLedger()
+        ledger.apply(.finalized([word(100..<200, "b"), word(0..<100, "a")], through: 200), from: "x", heardThrough: 400)
+        XCTAssertEqual(ledger.finalized.map(\.text), ["a", "b"])
+        XCTAssertEqual(ledger.droppedDuplicates, 0)
     }
 
     func testAcceptedWordsTrimTheVolatileHypothesisEvenWithoutAThroughAdvance() {
@@ -204,6 +251,13 @@ final class TranscriptAuditorTests: XCTestCase {
         TranscriptToken(range: range, text: "w", engine: "x")
     }
 
+    func testStandaloneAuditChecksBoundsAndSettlementWithoutASnapshot() {
+        let violations = TranscriptAuditor.audit(tokens: [token(0..<10), token(15..<30)], gaps: [10..<15], audioEnd: 20, settledThrough: 15)
+        XCTAssertTrue(violations.contains(.tokenOutOfBounds(tokenIndex: 1)))
+        XCTAssertTrue(violations.contains(.unsettledAudio(watermark: 15, audioEnd: 20)))
+        XCTAssertEqual(TranscriptAuditor.audit(tokens: [token(0..<10)], gaps: [10..<20], audioEnd: 20, settledThrough: 20), [])
+    }
+
     func testCleanTranscriptHasNoViolations() {
         XCTAssertEqual(TranscriptAuditor.audit(tokens: [token(0..<10), token(10..<20)], gaps: [20..<30, 40..<50]), [])
     }
@@ -212,7 +266,7 @@ final class TranscriptAuditorTests: XCTestCase {
         let snapshot = SessionSnapshot(
             state: .finished("x"), isFinished: true, finalized: [token(0..<10)], volatile: [], gaps: [],
             watermark: 10, audioEnd: 20, failovers: [], lastRouting: nil, droppedDuplicates: 0,
-            droppedStraddling: 0, droppedInsideGaps: 0, droppedMalformed: 0, clampedFinalizations: 0, overruns: 0, sourceDiscontinuities: 0)
+            droppedStraddling: 0, droppedInsideGaps: 0, acceptedAcrossSeam: 0, droppedMalformed: 0, clampedFinalizations: 0, overruns: 0, sourceDiscontinuities: 0)
         XCTAssertFalse(snapshot.isFullyAccounted)
         XCTAssertEqual(TranscriptAuditor.audit(snapshot), [.unsettledAudio(watermark: 10, audioEnd: 20)])
     }
@@ -221,7 +275,7 @@ final class TranscriptAuditorTests: XCTestCase {
         let snapshot = SessionSnapshot(
             state: .finished("x"), isFinished: true, finalized: [token(0..<10), token(15..<30)], volatile: [], gaps: [10..<15, 30..<40],
             watermark: 20, audioEnd: 20, failovers: [], lastRouting: nil, droppedDuplicates: 0,
-            droppedStraddling: 0, droppedInsideGaps: 0, droppedMalformed: 0, clampedFinalizations: 0, overruns: 0, sourceDiscontinuities: 0)
+            droppedStraddling: 0, droppedInsideGaps: 0, acceptedAcrossSeam: 0, droppedMalformed: 0, clampedFinalizations: 0, overruns: 0, sourceDiscontinuities: 0)
         let violations = TranscriptAuditor.audit(snapshot)
         XCTAssertTrue(violations.contains(.tokenOutOfBounds(tokenIndex: 1)))
         XCTAssertTrue(violations.contains(.gapOutOfBounds(gapIndex: 1)))
