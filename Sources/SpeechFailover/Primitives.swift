@@ -30,7 +30,8 @@ public enum SpeechFailoverError: Error, Equatable, Sendable {
     case duplicateEngineID(EngineID)
     /// `ingest` was called after `finish`.
     case sessionClosed
-    /// An engine call did not complete before `FailoverPolicy.callTimeout`.
+    /// An engine call did not complete in time: `feed` or `finish` before
+    /// `FailoverPolicy.callTimeout`, or `makeStream` before `FailoverPolicy.startTimeout`.
     case timedOut
 }
 

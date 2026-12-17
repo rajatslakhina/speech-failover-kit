@@ -68,6 +68,18 @@ final class PlaygroundModel {
         }
     }
 
+    /// Stops any run and clears its results, so a newly selected scenario never shows another
+    /// scenario's numbers (or formats them with the wrong sample rate).
+    func reset() {
+        runTask?.cancel()
+        runTask = nil
+        runID += 1
+        snapshot = nil
+        engineIDs = []
+        errorMessage = nil
+        isRunning = false
+    }
+
     /// Feeds the scenario's audio chunk by chunk, reporting a snapshot after each chunk.
     nonisolated private static func execute(
         _ scenario: PlaygroundScenario,
@@ -141,6 +153,7 @@ public struct FailoverPlaygroundView: View {
             .task {
                 if autoRun { model.run(scenario) }
             }
+            .onChange(of: selectedID) { model.reset() }
         } else {
             Text("No scenarios.").foregroundStyle(.secondary).padding()
         }

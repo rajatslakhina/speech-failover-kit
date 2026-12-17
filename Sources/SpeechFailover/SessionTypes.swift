@@ -1,4 +1,5 @@
-/// Failover limits. Every limit is a number of events, not of time, except `callTimeout`.
+/// Failover limits. `callTimeout` and `startTimeout` are wall-clock limits; the frame settings are
+/// lengths of audio; the rest are counts of events.
 public struct FailoverPolicy: Sendable, Equatable {
     /// How many times one session may replace a failed engine. An engine that fails to start
     /// counts as a failure too. When the allowance is used up the session stops recognising and
