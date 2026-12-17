@@ -33,7 +33,7 @@ MUTANTS = [
      "let target = max(oldest, ledger.watermark)", "pre-roll is ignored"),
     ("TranscriptionSession.swift", "if ledger.watermark < oldest {", "if false {",
      "evicted audio is skipped silently instead of declared lost"),
-    ("TranscriptionSession.swift", "                ledger.declareGap(upTo: next.start)\n", "",
+    ("TranscriptionSession.swift", "                ledger.declareGap(upTo: gapEnd)\n", "",
      "overrun audio is skipped silently"),
     ("TranscriptionSession.swift", "if count >= policy.failuresPerEngine { exhausted.insert(failure.engine) }",
      "if count > policy.failuresPerEngine { exhausted.insert(failure.engine) }",
@@ -44,7 +44,7 @@ MUTANTS = [
      "finish leaves unfinalized audio unsettled"),
     ("TranscriptionSession.swift", "        ledger.declareGap(upTo: buffer.end)\n        if let failure {", "        if let failure {",
      "stopping recognition does not declare the remaining audio lost"),
-    ("TranscriptionSession.swift", "            group.addTask {\n                try await sleep(timeout)\n                return nil\n            }\n", "",
+    ("TranscriptionSession.swift", "            work.cancel()\n            return true\n", "            return false\n",
      "engine calls have no timeout (a hung engine hangs the session)"),
     ("TranscriptionSession.swift", "heardThrough = max(heardThrough, next.end)", "heardThrough = next.start",
      "the session under-reports what the engine heard"),
@@ -65,6 +65,25 @@ MUTANTS = [
      "auditor misses unsettled audio"),
     ("ScriptedEngine.swift", "            through = straddling.range.lowerBound\n", "",
      "scripted engine declares the middle of a word final"),
+    ("TranscriptLedger.swift", "if overlapsGap(word.range) {", "if false {",
+     "words inside a declared gap are counted as duplicates"),
+    ("TranscriptLedger.swift", "} else if word.range.upperBound > watermark {", "} else if false {",
+     "words straddling the watermark are counted as duplicates"),
+    ("TranscriptLedger.swift", "            volatile.removeAll { $0.range.lowerBound < watermark }\n            return clamped", "            return clamped",
+     "accepted words leave stale volatile words behind"),
+    ("TranscriptionSession.swift", "        if case .failed = state {\n            ledger.declareGap(upTo: buffer.end)\n", "        if case .failed = state {\n",
+     "audio accepted after recognition stopped is left unsettled until finish"),
+    ("TranscriptionSession.swift", "        await startTask?.value\n        while let running = pumpTask", "        while let running = pumpTask",
+     "finish() during start settles early and the engine writes afterwards"),
+    ("TranscriptionSession.swift", "                guard epoch == myEpoch else { continue }\n                await failOver(", "                await failOver(",
+     "a cancelled call's failure starts a replacement engine"),
+    ("TranscriptionSession.swift", "if failure == nil { overruns = Saturating.increment(overruns) }", "",
+     "audio evicted before start is not counted as an overrun"),
+    ("TranscriptionSession.swift", "where ledger.apply(event, from: engine, heardThrough: heardThrough)",
+     "where ledger.apply(event, from: engine, heardThrough: buffer.end)", "over-claims are clamped to buffered, not heard, audio"),
+    ("TranscriptionSession.swift", "            Task { await old.cancel() }\n", "", "abandoned streams are never told to cancel"),
+    ("TranscriptAuditor.swift", "for (index, token) in snapshot.finalized.enumerated() where !inBounds(token.range) {",
+     "for (index, token) in snapshot.finalized.enumerated() where false {", "auditor misses tokens outside the audio"),
 ]
 
 
@@ -88,9 +107,12 @@ def run_tests(root: str) -> bool:
 
 def main() -> int:
     here = os.getcwd()
-    head = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    head = subprocess.run(["git", "rev-parse", "--verify", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if not head:
+        print("run this from a git checkout with at least one commit, so the result names the commit it tested")
+        return 2
     version = subprocess.run(["swift", "--version"], capture_output=True, text=True).stdout.strip().splitlines()
-    print(f"commit: {head or 'unknown'}")
+    print(f"commit: {head}")
     print(f"toolchain: {version[0] if version else 'unknown'}")
     survivors = []
     with tempfile.TemporaryDirectory() as scratch:

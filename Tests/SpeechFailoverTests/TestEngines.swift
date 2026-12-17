@@ -88,3 +88,87 @@ func waitUntil(_ condition: @Sendable () async -> Bool, file: StaticString = #fi
     }
     XCTFail("condition never became true", file: file, line: line)
 }
+
+/// Counts calls the session makes, so tests can assert on side effects, not only on output.
+actor Probe {
+    private(set) var makeCalls = 0
+    private(set) var finishCalls = 0
+    private(set) var cancelCalls = 0
+    func made() { makeCalls += 1 }
+    func finished() { finishCalls += 1 }
+    func cancelled() { cancelCalls += 1 }
+}
+
+/// A scripted engine (lag 1500) instrumented with a probe, an optional gate on `makeStream`, and an
+/// optional hang in `makeStream` or `finish` that raises `signal` when it begins.
+struct ProbeEngine: TranscriptionEngine {
+    enum Hang: Sendable { case start, finish }
+    let id: EngineID
+    let capabilities = EngineCapabilities(locales: ["en-US"], residentMemoryMB: 100, requiresInstalledAsset: false, isThermallyHeavy: false)
+    let probe: Probe
+    var startGate: Gate?
+    var hang: Hang?
+    var signal: Signal?
+
+    func makeStream(locale: String) async throws -> any RecognitionStream {
+        await probe.made()
+        if let startGate { try await startGate.pass() }
+        if hang == .start {
+            await signal?.set()
+            try await Task.sleep(for: .seconds(86_400))
+        }
+        return ProbeStream(inner: ScriptedStream(id: id, words: script(sentence), lag: 1500, faults: []), probe: probe, hangOnFinish: hang == .finish, signal: signal)
+    }
+}
+
+struct ProbeStream: RecognitionStream {
+    let inner: ScriptedStream
+    let probe: Probe
+    let hangOnFinish: Bool
+    let signal: Signal?
+
+    func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent] { try await inner.feed(chunk) }
+
+    func finish() async throws -> [RecognitionEvent] {
+        await probe.finished()
+        if hangOnFinish {
+            await signal?.set()
+            try await Task.sleep(for: .seconds(86_400))
+        }
+        return try await inner.finish()
+    }
+
+    func cancel() async { await probe.cancelled() }
+}
+
+/// First `feed` waits for the gate, then claims all audio up to `FramePosition.max` is final;
+/// every later `feed` throws. Used to show the claim is clamped to what the engine heard, not to
+/// what the session has buffered.
+struct GatedOverclaimEngine: TranscriptionEngine {
+    let id: EngineID = "overclaiming"
+    let capabilities = EngineCapabilities(locales: ["en-US"], residentMemoryMB: 100, requiresInstalledAsset: false, isThermallyHeavy: false)
+    let gate: Gate
+
+    func makeStream(locale: String) async throws -> any RecognitionStream { GatedOverclaimStream(gate: gate, feeds: Counter()) }
+}
+
+actor Counter {
+    private var value = 0
+    func next() -> Int {
+        value += 1
+        return value
+    }
+}
+
+struct GatedOverclaimStream: RecognitionStream {
+    let gate: Gate
+    let feeds: Counter
+
+    func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent] {
+        try await gate.pass()
+        if await feeds.next() > 1 { throw ScriptedFault(message: "overclaiming crashed") }
+        return [.finalized([], through: .max)]
+    }
+
+    func finish() async throws -> [RecognitionEvent] { [] }
+}

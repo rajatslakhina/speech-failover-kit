@@ -14,8 +14,10 @@ struct SplitMix64: RandomNumberGenerator {
 }
 
 final class FailoverPropertyTests: XCTestCase {
-    /// Random scripts, random engine chains with random faults and lags, random replay windows
-    /// and chunk sizes. For every run:
+    /// Random scripts, random engine chains (crashing on feed, failing to start, failing on finish,
+    /// or healthy) with random finalization lags, random replay windows, pre-rolls and chunk sizes.
+    /// Hangs, timeouts and non-awaiting producers are covered by dedicated tests instead, because
+    /// they need controlled timing. For every run:
     /// - every frame of audio is settled (`isFullyAccounted`) and the auditor finds nothing;
     /// - every transcript word is a real script word (nothing invented or mis-timed);
     /// - every script word inside the audio that does not touch a declared gap appears in the
@@ -66,6 +68,7 @@ final class FailoverPropertyTests: XCTestCase {
             XCTAssertEqual(TranscriptAuditor.audit(snapshot), [], "seed \(seed)")
             XCTAssertEqual(snapshot.droppedMalformed, 0, "seed \(seed)")
             XCTAssertEqual(snapshot.clampedFinalizations, 0, "seed \(seed)")
+            XCTAssertEqual(snapshot.droppedStraddling, 0, "seed \(seed): an honest engine never straddles")
             let byRange = Dictionary(uniqueKeysWithValues: words.map { ($0.range, $0.text) })
             for token in snapshot.finalized {
                 XCTAssertEqual(byRange[token.range], token.text, "seed \(seed): invented or mis-timed word \(token)")
@@ -76,11 +79,12 @@ final class FailoverPropertyTests: XCTestCase {
                 XCTAssertTrue(transcribed.contains(word.range), "seed \(seed): \(word.text) silently missing")
             }
             if !snapshot.failovers.isEmpty { coverage.failedOver += 1 }
-            if snapshot.droppedBehindWatermark > 0 { coverage.deduplicated += 1 }
+            if snapshot.droppedDuplicates > 0 { coverage.deduplicated += 1 }
             if snapshot.failovers.contains(where: { if case .replacedBy(_, _, let lost?) = $0.outcome { !lost.isEmpty } else { false } }) {
                 coverage.lostToEviction += 1
             }
-            if case .failed = snapshot.state { coverage.stopped += 1 }
+            if case .failed(.failoverBudgetExhausted) = snapshot.state { coverage.budgetStopped += 1 }
+            if case .failed(.noEligibleEngine) = snapshot.state { coverage.noEngineLeft += 1 }
             if case .finished = snapshot.state, !snapshot.failovers.isEmpty { coverage.recovered += 1 }
         }
         // The properties above are only as strong as the schedules that reach them. Require that
@@ -88,9 +92,10 @@ final class FailoverPropertyTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(coverage.failedOver, 50, "\(coverage)")
         XCTAssertGreaterThanOrEqual(coverage.deduplicated, 20, "\(coverage)")
         XCTAssertGreaterThanOrEqual(coverage.lostToEviction, 10, "\(coverage)")
-        XCTAssertGreaterThanOrEqual(coverage.stopped, 10, "\(coverage)")
+        XCTAssertGreaterThanOrEqual(coverage.budgetStopped, 10, "\(coverage)")
+        XCTAssertGreaterThanOrEqual(coverage.noEngineLeft, 10, "\(coverage)")
         XCTAssertGreaterThanOrEqual(coverage.recovered, 20, "\(coverage)")
     }
 
-    private struct Coverage { var failedOver = 0, deduplicated = 0, lostToEviction = 0, stopped = 0, recovered = 0 }
+    private struct Coverage { var failedOver = 0, deduplicated = 0, lostToEviction = 0, budgetStopped = 0, noEngineLeft = 0, recovered = 0 }
 }

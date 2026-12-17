@@ -146,6 +146,7 @@ public struct FailoverPlaygroundView: View {
                     ForEach(scenarios) { Text($0.title).tag($0.id) }
                 }
                 .pickerStyle(.menu)
+                .disabled(model.isRunning)
                 Spacer()
                 Button(model.isRunning ? "Running…" : "Run") { model.run(scenario) }
                     .buttonStyle(.borderedProminent)
@@ -177,22 +178,38 @@ private struct StatusHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(alignment: .firstTextBaseline) {
                 Text(stateText).font(.headline)
                 Spacer()
-                if snapshot.isFinished {
-                    Label(snapshot.isFullyAccounted ? "All audio accounted for" : "Unsettled audio",
-                          systemImage: snapshot.isFullyAccounted ? "checkmark.seal.fill" : "xmark.octagon.fill")
-                        .font(.caption.bold())
-                        .foregroundStyle(snapshot.isFullyAccounted ? .green : .red)
-                }
+                if snapshot.isFinished { settlementBadge }
             }
             HStack(spacing: 0) {
-                metric("\(snapshot.finalized.count)", "words")
-                metric("\(snapshot.failovers.count)", "failovers")
-                metric("\(snapshot.droppedBehindWatermark)", "duplicates dropped")
-                metric(seconds(snapshot.lostFrames), "s lost")
+                metric("\(snapshot.finalized.count)", snapshot.finalized.count == 1 ? "word" : "words")
+                metric("\(snapshot.engineSwitches)", snapshot.engineSwitches == 1 ? "engine switch" : "engine switches")
+                metric("\(snapshot.droppedDuplicates)", snapshot.droppedDuplicates == 1 ? "re-heard word dropped" : "re-heard words dropped")
+                metric(seconds(snapshot.lostFrames), "s declared lost")
             }
+            if snapshot.droppedStraddling > 0 {
+                Label("\(snapshot.droppedStraddling) word(s) dropped because an engine declared audio final mid-word",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    /// Green when nothing was lost; amber when the books close only because loss was declared.
+    @ViewBuilder
+    private var settlementBadge: some View {
+        if !snapshot.isFullyAccounted {
+            Label("Unsettled audio", systemImage: "xmark.octagon.fill")
+                .font(.caption.bold()).foregroundStyle(.red)
+        } else if snapshot.lostFrames > 0 {
+            Label("Accounted for, \(seconds(snapshot.lostFrames)) s declared lost", systemImage: "exclamationmark.circle.fill")
+                .font(.caption.bold()).foregroundStyle(.orange)
+        } else {
+            Label("All audio transcribed", systemImage: "checkmark.seal.fill")
+                .font(.caption.bold()).foregroundStyle(.green)
         }
     }
 
@@ -200,10 +217,12 @@ private struct StatusHeader: View {
         switch snapshot.state {
         case .idle: "Idle"
         case .running(let engine): "Listening with \(engine)"
+        case .switching(let engine): "\(engine) failed; switching engines"
         case .finished(let engine): "Finished on \(engine)"
         case .failed(.notStarted): "Not started"
         case .failed(.noEligibleEngine): "No engine can run"
         case .failed(.failoverBudgetExhausted): "Stopped: failover budget used up"
+        case .failed(.cancelled): "Cancelled"
         }
     }
 
@@ -248,7 +267,7 @@ private struct FailoverLog: View {
             }
             ForEach(Array(snapshot.failovers.enumerated()), id: \.offset) { _, record in
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: "\(record.failed) failed on \(record.cause.call.rawValue)\(record.cause.timedOut ? " (timed out)" : "") at \(time(record.audioEnd))")
+                    Text(verbatim: headline(record))
                         .font(.subheadline.bold())
                     Text(outcome(record.outcome)).font(.caption).foregroundStyle(.secondary)
                 }
@@ -266,6 +285,19 @@ private struct FailoverLog: View {
 
     private func time(_ frame: FramePosition) -> String {
         (Double(frame) / Double(max(1, framesPerSecond))).formatted(.number.precision(.fractionLength(2))) + " s"
+    }
+
+    private func headline(_ record: FailoverRecord) -> String {
+        let how = record.cause.timedOut ? "timed out" : "failed"
+        switch record.cause.call {
+        case .feed:
+            if let during = record.cause.during {
+                return "\(record.failed) \(how) hearing \(time(during.lowerBound))–\(time(during.upperBound))"
+            }
+            return "\(record.failed) \(how) while hearing audio"
+        case .start: return "\(record.failed) \(how) while starting"
+        case .finish: return "\(record.failed) \(how) while finishing"
+        }
     }
 
     private func outcome(_ outcome: FailoverOutcome) -> String {
@@ -286,6 +318,7 @@ private struct FailoverLog: View {
         case .notStarted: "the session was never started"
         case .noEligibleEngine: "no engine is eligible to run"
         case .failoverBudgetExhausted: "the failover budget is used up"
+        case .cancelled: "the session was cancelled"
         }
     }
 

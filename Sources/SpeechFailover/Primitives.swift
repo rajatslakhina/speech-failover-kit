@@ -88,6 +88,10 @@ public enum RecognitionEvent: Sendable, Equatable {
     /// Words the engine will never change, plus `through`: the engine promises that all audio
     /// before `through` is final, including silence that produced no words. `through` is what
     /// lets the session tell "nothing was said" apart from "nothing was recognised".
+    ///
+    /// Contract: `through` must not fall inside a word the engine has not finalized yet. A word
+    /// that starts before an earlier `through` and is finalized later is dropped (and counted in
+    /// `droppedStraddling`), because the session has already settled the audio it starts in.
     case finalized([RecognizedWord], through: FramePosition)
 }
 

@@ -8,11 +8,20 @@ public protocol TranscriptionEngine: Sendable {
     func makeStream(locale: String) async throws -> any RecognitionStream
 }
 
-/// One recognition pass. The session calls it from one task at a time and never calls `feed`
-/// after `finish`. Calls must honour task cancellation: a call that ignores it cannot be timed out.
+/// One recognition pass. The session calls `feed` and `finish` from one task at a time and never
+/// calls `feed` after `finish`. Calls must honour task cancellation: a call that ignores it cannot
+/// be timed out.
 public protocol RecognitionStream: Sendable {
     func feed(_ chunk: AudioChunk) async throws -> [RecognitionEvent]
     func finish() async throws -> [RecognitionEvent]
+    /// Called when the session abandons this stream (failover, timeout, `cancel()`), possibly
+    /// while a `feed` is still in flight. Release the model and other resources here. The session
+    /// does not wait for it.
+    func cancel() async
+}
+
+extension RecognitionStream {
+    public func cancel() async {}
 }
 
 /// What the router needs to know about an engine before choosing it.

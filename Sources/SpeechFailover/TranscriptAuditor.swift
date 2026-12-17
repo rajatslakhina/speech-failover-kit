@@ -1,6 +1,8 @@
-/// An independent check of a finished transcript. It does not trust the ledger: it re-derives the
-/// invariants from the output alone, so it can be pointed at any transcript (this library's, a
-/// naive concatenation, a server's) and it will say what is wrong with it.
+/// An independent check of a transcript's structure, re-derived from the output alone so it can be
+/// pointed at any transcript (this library's, a naive concatenation, a server's). It checks
+/// ordering, overlap (the same audio transcribed twice), empty or out-of-range spans, gap
+/// disjointness and, for a finished session, that all audio is settled. It cannot tell whether a
+/// word that was spoken is missing; that needs ground truth, which the package's property test has.
 public enum TranscriptViolation: Sendable, Equatable {
     /// Token `index` overlaps the token before it: the same audio was transcribed twice.
     case duplicatedAudio(tokenIndex: Int)
@@ -10,6 +12,10 @@ public enum TranscriptViolation: Sendable, Equatable {
     case tokenInsideGap(tokenIndex: Int)
     /// Gap `index` overlaps or precedes the gap before it.
     case gapsNotDisjoint(gapIndex: Int)
+    /// Token `index` has an empty range, or lies outside `[0, audioEnd)`.
+    case tokenOutOfBounds(tokenIndex: Int)
+    /// Gap `index` is empty, or lies outside `[0, audioEnd)`.
+    case gapOutOfBounds(gapIndex: Int)
     /// The transcript does not settle all accepted audio.
     case unsettledAudio(watermark: FramePosition, audioEnd: FramePosition)
 }
@@ -17,6 +23,16 @@ public enum TranscriptViolation: Sendable, Equatable {
 public enum TranscriptAuditor {
     public static func audit(_ snapshot: SessionSnapshot) -> [TranscriptViolation] {
         var violations = audit(tokens: snapshot.finalized, gaps: snapshot.gaps)
+        let bounds: Range<FramePosition> = 0..<max(0, snapshot.audioEnd)
+        func inBounds(_ range: Range<FramePosition>) -> Bool {
+            !range.isEmpty && range.lowerBound >= bounds.lowerBound && range.upperBound <= bounds.upperBound
+        }
+        for (index, token) in snapshot.finalized.enumerated() where !inBounds(token.range) {
+            violations.append(.tokenOutOfBounds(tokenIndex: index))
+        }
+        for (index, gap) in snapshot.gaps.enumerated() where !inBounds(gap) {
+            violations.append(.gapOutOfBounds(gapIndex: index))
+        }
         if snapshot.isFinished && snapshot.watermark != snapshot.audioEnd {
             violations.append(.unsettledAudio(watermark: snapshot.watermark, audioEnd: snapshot.audioEnd))
         }

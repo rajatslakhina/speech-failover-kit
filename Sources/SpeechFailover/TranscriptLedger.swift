@@ -7,20 +7,26 @@
 /// One rule keeps the transcript free of duplicates across failovers: **a finalized word is accepted
 /// only if it starts at or after the watermark.** When a new engine replays audio the old engine
 /// already finalized, the words it re-recognises start behind the watermark and are dropped and
-/// counted, never appended twice. The rule also drops words an engine finalizes out of order.
+/// counted, never appended twice. Every drop is counted under the reason it happened:
 ///
-/// Trade-off, chosen on purpose: a word that straddles the watermark (it began in audio that was
-/// already settled) is dropped rather than half-kept. Dropping is visible in `droppedBehindWatermark`;
-/// a duplicated word is not visible anywhere.
+/// - `droppedDuplicates`: the word lies wholly before the watermark, outside any gap. Audio that
+///   is already transcribed, heard again (pre-roll, chunk-granular replay, or an out-of-order
+///   engine).
+/// - `droppedStraddling`: the word starts before the watermark and ends after it. This happens
+///   only if an engine's `through` promise fell inside a word it had not finalized, which breaks
+///   the engine contract on `RecognitionEvent.finalized`. The word is dropped whole rather than
+///   half-kept; it is the one case where a spoken word can be missing without a declared gap,
+///   which is why it has its own counter.
+/// - `droppedInsideGaps`: the word overlaps audio already declared lost.
 public struct TranscriptLedger: Sendable, Equatable {
     public private(set) var finalized: [TranscriptToken] = []
     public private(set) var volatile: [TranscriptToken] = []
     /// Disjoint, ascending ranges of audio the session lost. Adjacent gaps are merged.
     public private(set) var gaps: [Range<FramePosition>] = []
     public private(set) var watermark: FramePosition = 0
-    /// Finalized words rejected because they start behind the watermark (replay duplicates,
-    /// out-of-order finalization, or words straddling a declared gap).
-    public private(set) var droppedBehindWatermark: Int = 0
+    public private(set) var droppedDuplicates: Int = 0
+    public private(set) var droppedStraddling: Int = 0
+    public private(set) var droppedInsideGaps: Int = 0
     /// Words rejected because their range is empty, starts before frame 0, or ends after the
     /// audio the engine has heard.
     public private(set) var droppedMalformed: Int = 0
@@ -46,7 +52,13 @@ public struct TranscriptLedger: Sendable, Equatable {
                     continue
                 }
                 guard word.range.lowerBound >= watermark else {
-                    droppedBehindWatermark = Saturating.increment(droppedBehindWatermark)
+                    if overlapsGap(word.range) {
+                        droppedInsideGaps = Saturating.increment(droppedInsideGaps)
+                    } else if word.range.upperBound > watermark {
+                        droppedStraddling = Saturating.increment(droppedStraddling)
+                    } else {
+                        droppedDuplicates = Saturating.increment(droppedDuplicates)
+                    }
                     continue
                 }
                 finalized.append(TranscriptToken(range: word.range, text: word.text, engine: engine))
@@ -54,6 +66,8 @@ public struct TranscriptLedger: Sendable, Equatable {
             }
             let clamped = through > heardThrough
             advance(to: min(through, heardThrough))
+            // Accepted words can move the watermark without `advance`; trim the hypothesis too.
+            volatile.removeAll { $0.range.lowerBound < watermark }
             return clamped
         }
     }
@@ -79,6 +93,16 @@ public struct TranscriptLedger: Sendable, Equatable {
         guard position > watermark else { return }
         watermark = position
         volatile.removeAll { $0.range.lowerBound < watermark }
+    }
+
+    /// Gaps are ascending and disjoint, so scan from the newest and stop at the first gap that
+    /// ends before the word starts.
+    private func overlapsGap(_ range: Range<FramePosition>) -> Bool {
+        for gap in gaps.reversed() {
+            if gap.upperBound <= range.lowerBound { return false }
+            if gap.overlaps(range) { return true }
+        }
+        return false
     }
 
     private func isWellFormed(_ word: RecognizedWord, heardThrough: FramePosition) -> Bool {

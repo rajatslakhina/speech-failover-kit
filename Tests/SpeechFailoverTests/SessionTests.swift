@@ -30,7 +30,8 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
         XCTAssertEqual(snapshot.finalized.first?.engine, "primary")
         XCTAssertEqual(snapshot.finalized.last?.engine, "fallback")
-        XCTAssertGreaterThan(snapshot.droppedBehindWatermark, 0, "the replay must actually have re-recognised a finalized word")
+        XCTAssertGreaterThan(snapshot.droppedDuplicates, 0, "the replay must actually have re-recognised a finalized word")
+        XCTAssertEqual(snapshot.droppedStraddling, 0)
         XCTAssertEqual(snapshot.gaps, [])
         XCTAssertTrue(snapshot.isFullyAccounted)
         XCTAssertEqual(TranscriptAuditor.audit(snapshot), [])
@@ -39,6 +40,7 @@ final class TranscriptionSessionTests: XCTestCase {
         // its promise stopped at 4750. Replay is whole chunks: the fallback re-hears 3000..<6000.
         XCTAssertEqual(snapshot.failovers[0].outcome, .replacedBy("fallback", replayFrom: 3000, lostToEviction: nil))
         XCTAssertEqual(snapshot.failovers[0].cause.call, .feed)
+        XCTAssertEqual(snapshot.failovers[0].cause.during, 6000..<9000, "the chunk being fed when it crashed")
         XCTAssertFalse(snapshot.failovers[0].cause.timedOut)
     }
 
@@ -53,7 +55,7 @@ final class TranscriptionSessionTests: XCTestCase {
         let snapshot = try await run(session)
         XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
         // Watermark 4750, pre-roll 2000: replay starts with the chunk 2500..<3000.
-        XCTAssertEqual(snapshot.droppedBehindWatermark, 1, "\"buffer\" (3250..<4250) is heard again in the pre-roll")
+        XCTAssertEqual(snapshot.droppedDuplicates, 1, "\"buffer\" (3250..<4250) is heard again in the pre-roll")
         XCTAssertEqual(TranscriptAuditor.audit(snapshot), [])
         guard expectCount(snapshot.failovers, 1) else { return }
         XCTAssertEqual(snapshot.failovers[0].outcome, .replacedBy("fallback", replayFrom: 2500, lostToEviction: nil))
@@ -119,7 +121,8 @@ final class TranscriptionSessionTests: XCTestCase {
             locale: "en-US", policy: policy, conditions: { roomyDevice })
         let snapshot = try await run(session)
         XCTAssertEqual(snapshot.state, .finished("fallback"))
-        XCTAssertTrue(snapshot.isFullyAccounted)
+        XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
+        XCTAssertEqual(snapshot.gaps, [])
         XCTAssertEqual(snapshot.failovers.first?.cause.timedOut, true)
     }
 
@@ -163,6 +166,8 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(atStop.state, .failed(.failoverBudgetExhausted))
         XCTAssertEqual(atStop.watermark, 9500, "stopping must settle the audio already accepted, before finish")
         try await feed(session, from: 9500, to: sentenceEnd)
+        let beforeFinish = await session.snapshot
+        XCTAssertEqual(beforeFinish.watermark, sentenceEnd, "audio accepted after the stop is declared lost as it arrives")
         let snapshot = await session.finish()
         XCTAssertEqual(snapshot.state, .failed(.failoverBudgetExhausted))
         XCTAssertTrue(snapshot.isFullyAccounted)
@@ -199,7 +204,30 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertGreaterThan(snapshot.clampedFinalizations, 0)
         XCTAssertEqual(snapshot.watermark, sentenceEnd)
         XCTAssertEqual(snapshot.gaps, [])
-        XCTAssertTrue(snapshot.isFullyAccounted)
+    }
+
+    /// The clamp is to the audio the engine heard, not to the audio the session has buffered: with
+    /// 2500 frames buffered and 500 heard, the watermark must stop at 500, so the replacement
+    /// replays from 500.
+    func testOverclaimIsClampedToHeardAudioNotToBufferedAudio() async throws {
+        let gate = Gate()
+        let session = try makeSession([GatedOverclaimEngine(gate: gate), engine("fallback")])
+        await session.start()
+        var producers: [Task<Void, any Error>] = []
+        for index in Int64(0)..<5 {
+            producers.append(Task { try await session.ingest(AudioChunk(start: index * 500, frameCount: 500)) })
+            if index == 0 {
+                try await waitUntil { await gate.isWaiting }
+            } else {
+                try await waitUntil { await session.snapshot.audioEnd == (index + 1) * 500 }
+            }
+        }
+        await gate.open()
+        for producer in producers { try await producer.value }
+        let snapshot = await session.finish()
+        XCTAssertEqual(snapshot.clampedFinalizations, 1)
+        guard expectCount(snapshot.failovers, 1) else { return }
+        XCTAssertEqual(snapshot.failovers[0].outcome, .replacedBy("fallback", replayFrom: 500, lostToEviction: nil))
     }
 
     /// A producer that does not wait for `ingest` outruns a blocked engine; audio evicted before the
@@ -222,6 +250,7 @@ final class TranscriptionSessionTests: XCTestCase {
         for producer in producers { try await producer.value }
         let snapshot = await session.finish()
         XCTAssertEqual(snapshot.overruns, 1)
+        XCTAssertEqual(snapshot.droppedInsideGaps, 1, "\"the\" (250..<1250), finalized after the overrun, lies in the gap")
         // The engine heard 0..<500 ("the" in progress: promise stops at 250); 500..<1500 was evicted.
         XCTAssertEqual(snapshot.gaps.first, 250..<1500)
         XCTAssertTrue(snapshot.isFullyAccounted)
@@ -229,13 +258,18 @@ final class TranscriptionSessionTests: XCTestCase {
     }
 
     func testFinishIsIdempotentAndCloseRejectsFurtherAudio() async throws {
-        let session = try makeSession([engine("primary")])
+        let probe = Probe()
+        let session = try makeSession([ProbeEngine(id: "primary", probe: probe)])
         await session.start()
         try await feed(session, to: 3000)
         async let first = session.finish()
         async let second = session.finish()
         let (a, b) = await (first, second)
         XCTAssertEqual(a, b)
+        let third = await session.finish()
+        XCTAssertEqual(a, third)
+        let finishCalls = await probe.finishCalls
+        XCTAssertEqual(finishCalls, 1, "the engine is finished once, however often finish() is called")
         do {
             try await session.ingest(AudioChunk(start: 3000, frameCount: 10))
             XCTFail("ingest after finish must throw")
@@ -257,14 +291,136 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertThrowsError(try makeSession([engine("a"), engine("a")])) {
             XCTAssertEqual($0 as? SpeechFailoverError, .duplicateEngineID("a"))
         }
-        for policy in [
-            FailoverPolicy(maxFailovers: -1),
-            FailoverPolicy(failuresPerEngine: 0),
-            FailoverPolicy(callTimeout: .zero),
-            FailoverPolicy(replayBufferFrames: 0),
-            FailoverPolicy(replayPrerollFrames: -1),
-        ] {
-            XCTAssertThrowsError(try makeSession([engine("a")], policy: policy))
+        let cases: [(FailoverPolicy, String)] = [
+            (FailoverPolicy(maxFailovers: -1), "maxFailovers must be >= 0"),
+            (FailoverPolicy(failuresPerEngine: 0), "failuresPerEngine must be >= 1"),
+            (FailoverPolicy(callTimeout: .zero), "callTimeout must be > 0"),
+            (FailoverPolicy(startTimeout: .zero), "startTimeout must be > 0"),
+            (FailoverPolicy(replayBufferFrames: 0), "replayBufferFrames must be > 0"),
+            (FailoverPolicy(replayPrerollFrames: -1), "replayPrerollFrames must be >= 0"),
+        ]
+        for (policy, message) in cases {
+            XCTAssertThrowsError(try makeSession([engine("a")], policy: policy)) {
+                XCTAssertEqual($0 as? SpeechFailoverError, .invalidConfiguration(message))
+            }
         }
+    }
+
+    /// `finish()` arrives while the first engine is still starting. It must wait for the start, so
+    /// the engine cannot write into a transcript that was already settled.
+    func testFinishDuringStartWaitsForTheEngineInsteadOfSettlingEarly() async throws {
+        let gate = Gate()
+        let session = try makeSession([ProbeEngine(id: "primary", probe: Probe(), startGate: gate)])
+        try await feed(session, to: 3000)
+        let starter = Task { await session.start() }
+        try await waitUntil { await gate.isWaiting }
+        let finisher = Task { await session.finish() }
+        try await Task.sleep(for: .milliseconds(50)) // let finish() reach its wait
+        await gate.open()
+        await starter.value
+        let final = await finisher.value
+        let after = await session.snapshot
+        XCTAssertEqual(final.state, .finished("primary"))
+        XCTAssertEqual(final.finalized.map(\.text), ["the", "replay"])
+        XCTAssertEqual(final, after, "nothing may change after finish() returned")
+    }
+
+    func testEngineThatHangsWhileStartingTimesOutAndIsReplaced() async throws {
+        let signal = Signal()
+        let session = try makeSession(
+            [ProbeEngine(id: "primary", probe: Probe(), hang: .start, signal: signal), engine("fallback")],
+            sleep: { _ in try await signal.wait() })
+        let snapshot = try await run(session)
+        XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
+        guard expectCount(snapshot.failovers, 1) else { return }
+        XCTAssertEqual(snapshot.failovers[0].cause.call, .start)
+        XCTAssertTrue(snapshot.failovers[0].cause.timedOut)
+    }
+
+    func testEngineThatHangsWhileFinishingTimesOutAndTheReplacementFinishes() async throws {
+        let signal = Signal()
+        let session = try makeSession(
+            [ProbeEngine(id: "primary", probe: Probe(), hang: .finish, signal: signal), engine("fallback")],
+            sleep: { _ in try await signal.wait() })
+        let snapshot = try await run(session)
+        XCTAssertEqual(snapshot.finalized.map(\.text), sentence)
+        XCTAssertEqual(snapshot.state, .finished("fallback"))
+        guard expectCount(snapshot.failovers, 1) else { return }
+        XCTAssertEqual(snapshot.failovers[0].cause.call, .finish)
+        XCTAssertTrue(snapshot.failovers[0].cause.timedOut)
+    }
+
+    func testCancelDeclaresTheRestLostCancelsTheStreamAndClosesTheSession() async throws {
+        let probe = Probe()
+        let session = try makeSession([ProbeEngine(id: "primary", probe: probe)])
+        await session.start()
+        try await feed(session, to: 6000)
+        let snapshot = await session.cancel()
+        XCTAssertEqual(snapshot.state, .failed(.cancelled))
+        XCTAssertTrue(snapshot.isFinished)
+        XCTAssertEqual(snapshot.watermark, 6000)
+        XCTAssertEqual(snapshot.gaps.last?.upperBound, 6000)
+        XCTAssertEqual(snapshot.finalized.map(\.text), ["the", "replay", "buffer"], "only what was finalized before the cancel")
+        try await waitUntil { await probe.cancelCalls == 1 }
+        do {
+            try await session.ingest(AudioChunk(start: 6000, frameCount: 10))
+            XCTFail("ingest after cancel must throw")
+        } catch {
+            XCTAssertEqual(error as? SpeechFailoverError, .sessionClosed)
+        }
+        let again = await session.finish()
+        XCTAssertEqual(again, snapshot)
+    }
+
+    /// The engine hangs and the timer never fires; `cancel()` must still return, and the hung
+    /// call's eventual failure must not start a replacement engine.
+    func testCancelInterruptsAHungCallAndDoesNotFailOver() async throws {
+        let signal = Signal()
+        let session = try makeSession([HangingEngine(id: "primary", hangAfter: 3000, signal: signal), engine("fallback")])
+        await session.start()
+        let producer = Task { try await feed(session, to: 6000) }
+        try await waitUntil { await signal.isSet }
+        let snapshot = await session.cancel()
+        do {
+            try await producer.value // its next chunk hits the closed session
+            XCTFail("the producer's next ingest must throw")
+        } catch {
+            XCTAssertEqual(error as? SpeechFailoverError, .sessionClosed)
+        }
+        XCTAssertEqual(snapshot.state, .failed(.cancelled))
+        XCTAssertEqual(snapshot.failovers, [])
+        let later = await session.snapshot
+        XCTAssertEqual(later, snapshot)
+    }
+
+    func testStateShowsSwitchingWhileTheReplacementStarts() async throws {
+        let gate = Gate()
+        let session = try makeSession([
+            engine("primary", faults: [.throwsOnFeed(atFrame: 3000)]),
+            ProbeEngine(id: "fallback", probe: Probe(), startGate: gate),
+        ])
+        await session.start()
+        let producer = Task { try await feed(session, to: sentenceEnd) }
+        try await waitUntil { await gate.isWaiting }
+        let during = await session.snapshot
+        XCTAssertEqual(during.state, .switching(from: "primary"))
+        XCTAssertEqual(during.volatile, [], "the failed engine's hypothesis is gone")
+        await gate.open()
+        try await producer.value
+        let snapshot = await session.finish()
+        XCTAssertEqual(snapshot.state, .finished("fallback"))
+    }
+
+    /// Audio ingested before `start()` that the buffer could not hold was never heard by any
+    /// engine: it is declared lost and counted as an overrun.
+    func testAudioEvictedBeforeStartIsDeclaredLostAndCountedAsOverrun() async throws {
+        let policy = FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(60), replayBufferFrames: 1000, replayPrerollFrames: 0)
+        let session = try makeSession([engine("primary")], policy: policy)
+        try await feed(session, to: 3000)
+        await session.start()
+        let snapshot = await session.finish()
+        XCTAssertEqual(snapshot.overruns, 1)
+        XCTAssertEqual(snapshot.gaps.first, 0..<2000)
+        XCTAssertEqual(snapshot.failovers, [])
     }
 }
