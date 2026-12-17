@@ -178,10 +178,11 @@ public actor TranscriptionSession {
                 // declaration starts at the watermark, not at `heardThrough`: the ledger keeps one
                 // watermark and no gaps ahead of it, so audio this engine heard but had not
                 // finalized is declared lost too (its words, if finalized later, are counted in
-                // `droppedInsideGaps`). It is an overrun only if no engine ever heard it: replay
-                // audio a failed engine had heard, evicted before its replacement re-heard it, is
-                // a loss at failover, not an overrun.
-                if heardByAnyEngine < gapEnd { overruns = Saturating.increment(overruns) }
+                // `droppedInsideGaps`). It is an overrun only if audio no engine ever heard was
+                // evicted: replay audio a failed engine had heard, evicted before its replacement
+                // re-heard it, is a loss at failover, and a stretch the source skipped was never
+                // in the buffer at all (`gapEnd` can lie past one), so compare with what was evicted.
+                if heardByAnyEngine < buffer.evictedThrough { overruns = Saturating.increment(overruns) }
                 ledger.declareGap(upTo: gapEnd)
             }
             let myEpoch = epoch
@@ -295,9 +296,10 @@ public actor TranscriptionSession {
                 if ledger.watermark < oldest {
                     lost = ledger.watermark..<oldest
                     ledger.declareGap(upTo: oldest)
-                    // Part of it no engine ever heard (before the first start, or while engines
-                    // failed to start or were being replaced): that is an overrun.
-                    if heardByAnyEngine < oldest { overruns = Saturating.increment(overruns) }
+                    // If audio no engine ever heard was evicted (before the first start, or while
+                    // engines failed to start or were being replaced), that is an overrun. Compare
+                    // with what was evicted, not `oldest`, which can lie past a source discontinuity.
+                    if heardByAnyEngine < buffer.evictedThrough { overruns = Saturating.increment(overruns) }
                 }
                 // Both operands are >= 0, so the subtraction cannot overflow. Replay is whole
                 // chunks, so the engine actually starts hearing at the start of the chunk that

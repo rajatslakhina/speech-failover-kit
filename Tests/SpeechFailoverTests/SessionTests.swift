@@ -703,6 +703,55 @@ final class TranscriptionSessionTests: XCTestCase {
         XCTAssertEqual(TranscriptAuditor.audit(snapshot), [])
     }
 
+    /// The same, with the source skipping audio just before the crash: the stretch it skipped was
+    /// never in the buffer, so it cannot make heard replay audio count as an overrun.
+    func testDiscontinuityNextToEvictedReplayAudioIsNotAnOverrun() async throws {
+        let gate = Gate()
+        let policy = FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(60), replayBufferFrames: 2000, replayPrerollFrames: 0)
+        let session = try makeSession([
+            engine("primary", faults: [.throwsOnFeed(atFrame: 3500)]),
+            GatedEngine(gate: gate),
+        ], policy: policy)
+        await session.start()
+        try await feed(session, to: 3000)
+        var producers: [Task<Void, any Error>] = []
+        producers.append(Task { try await session.ingest(AudioChunk(start: 3500, frameCount: 500)) }) // skips 3000..<3500
+        try await waitUntil { await gate.isWaiting }
+        for index in Int64(8)..<11 {
+            producers.append(Task { try await session.ingest(AudioChunk(start: index * 500, frameCount: 500)) })
+            try await waitUntil { await session.snapshot.audioEnd == (index + 1) * 500 }
+        }
+        await gate.open()
+        for producer in producers { try await producer.value }
+        let snapshot = await session.finish()
+        XCTAssertEqual(snapshot.sourceDiscontinuities, 1)
+        XCTAssertGreaterThan(snapshot.lostFrames, 0, "evicted replay audio is declared lost")
+        XCTAssertEqual(snapshot.overruns, 0, "everything evicted had been heard by the primary")
+        XCTAssertTrue(snapshot.isFullyAccounted)
+    }
+
+    /// At failover the oldest buffered frame lies past a stretch the source skipped; everything
+    /// evicted had been heard, so the loss is declared but is not an overrun.
+    func testLossAtFailoverAfterADiscontinuityIsNotAnOverrun() async throws {
+        let policy = FailoverPolicy(maxFailovers: 3, failuresPerEngine: 1, callTimeout: .seconds(60), replayBufferFrames: 500, replayPrerollFrames: 0)
+        let session = try makeSession([
+            engine("primary", faults: [.throwsOnFeed(atFrame: 3500)]),
+            engine("fallback"),
+        ], policy: policy)
+        await session.start()
+        try await feed(session, to: 3000)
+        try await feed(session, from: 3500, to: sentenceEnd)
+        let snapshot = await session.finish()
+        XCTAssertEqual(snapshot.sourceDiscontinuities, 1)
+        guard expectCount(snapshot.failovers, 1) else { return }
+        guard case .replacedBy(_, _, let lost?) = snapshot.failovers[0].outcome else {
+            return XCTFail("expected a replacement with audio lost to eviction")
+        }
+        XCTAssertEqual(lost.upperBound, 3500, "the gap runs to the oldest buffered frame, past the skipped stretch")
+        XCTAssertEqual(snapshot.overruns, 0, "everything evicted (through 3000) had been heard")
+        XCTAssertTrue(snapshot.isFullyAccounted)
+    }
+
     /// A source that skips audio is not an overrun: nothing was evicted unheard.
     func testSourceDiscontinuityIsNotAnOverrun() async throws {
         let session = try makeSession([engine("primary")])
