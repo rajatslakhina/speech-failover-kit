@@ -1,0 +1,72 @@
+# Re-runs CI once when a macOS job was cancelled because GitHub never gave it a runner.
+#
+# Since early December 2026, jobs on `macos-26` sometimes sit in the queue for 15 minutes
+# and are then cancelled with the annotation "The job was not acquired by Runner of type
+# hosted even after multiple attempts". Nothing in the code failed, but the run is marked
+# failed. This workflow looks at each finished CI run and re-runs the cancelled jobs only
+# when every job that did not succeed is one of those runner timeouts, so a real build or
+# test failure is never retried.
+name: Retry runner timeouts
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write # re-run the failed jobs
+  checks: read # read the job annotations
+
+jobs:
+  retry:
+    if: >-
+      (github.event.workflow_run.conclusion == 'failure' ||
+       github.event.workflow_run.conclusion == 'cancelled') &&
+      github.event.workflow_run.run_attempt < 3 &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-run jobs that never got a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+
+          # Only retry the newest commit on its branch: re-running an older run could take
+          # the concurrency slot from a newer run that is already waiting.
+          tip=$(gh api "repos/$REPO/commits/$HEAD_BRANCH" --jq .sha)
+          if [ "$tip" != "$HEAD_SHA" ]; then
+            echo "A newer commit ($tip) is on $HEAD_BRANCH; not retrying $HEAD_SHA."
+            exit 0
+          fi
+
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.id) \(.steps | length) \(.name)"')
+          if [ -z "$jobs" ]; then
+            echo "No unsuccessful jobs to look at."
+            exit 0
+          fi
+
+          timeouts=0
+          while read -r id steps name; do
+            notes=""
+            if [ "$steps" -eq 0 ]; then
+              notes=$(gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message')
+            fi
+            if [[ "$notes" == *"not acquired by Runner"* ]]; then
+              echo "Runner timeout: $name"
+              timeouts=$((timeouts + 1))
+            else
+              echo "Real failure, not retrying the run: $name"
+              exit 0
+            fi
+          done <<< "$jobs"
+
+          echo "Re-running $timeouts job(s) of run $RUN_ID (attempt $ATTEMPT)."
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs" --silent
